@@ -13,7 +13,8 @@ import threading
 import time
 import uuid
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import cached_property, partial
 from pathlib import Path
 
 import msgspec
@@ -23,10 +24,15 @@ from sglang_activation_monitor_sidecar.contract import (
     Gap,
     RequestEnd,
     RequestStart,
+    ResumeDecode,
     Rows,
 )
 from sglang_activation_monitor_sidecar.features import FeatureProjector
-from sglang_activation_monitor_sidecar.transport import Publisher
+from sglang_activation_monitor_sidecar.transport import (
+    Publisher,
+    owner_publishers,
+    validate_owner_endpoints,
+)
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
@@ -64,15 +70,28 @@ def validate_configuration(config):
         config.activation_monitor_sidecar_probes,
         config.activation_monitor_sidecar_endpoint,
     )
-    if not probes and endpoint is None:
+    owners = config.activation_monitor_sidecar_owners
+    if owners is not None:
+        if endpoint is not None:
+            raise ValueError(
+                "Choose either a single scorer endpoint or a scorer owner map"
+            )
+        validate_owner_endpoints(owners, config.activation_monitor_sidecar_queue_bytes)
+        if envs.SGLANG_RUST_SERVER.get() or config.grpc_port is not None:
+            raise ValueError(
+                "Named scorer owners require the Python Engine or HTTP frontend"
+            )
+    if not probes and endpoint is None and owners is None:
         if config.activation_monitor_sidecar_input_scores:
             raise ValueError(
                 "Input scores require configured sidecar probes and an endpoint"
             )
         return
-    if not probes or not endpoint or not endpoint.startswith(("tcp://", "ipc://")):
+    if not probes or (
+        owners is None and not (endpoint or "").startswith(("tcp://", "ipc://"))
+    ):
         raise ValueError(
-            "Sidecar export requires probes and a tcp:// or ipc:// endpoint"
+            "Sidecar export requires probes and a feature endpoint or scorer owner map"
         )
     specs = msgspec.convert(probes, type=list[ProbeConfig])
     names = [p.name for p in specs]
@@ -150,6 +169,8 @@ class RequestSnapshot:
     lora_id: str | None = None
     engine_rid: str = ""
     epoch_state: _EpochState | None = None
+    scorer_owner: str | None = None
+    resume_decode: bool = False
 
 
 @dataclass
@@ -166,6 +187,7 @@ class FeatureOutput:
     prefixes: tuple[int, ...] | None = None
     export_timestamp: float = 0.0
     input_origins: tuple[torch.Tensor | None, ...] = ()
+    _readback_lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def select_rows(self, indices):
         rows = indices.clamp_min(0).reshape(-1).long()
@@ -199,13 +221,17 @@ class FeatureOutput:
     def consume(self, batch, commits):
         self.export_timestamp = time.time()
         snapshots = []
-        fresh_reqs = []
+        by_owner = {}
         for i, (req, commit) in enumerate(zip(batch.reqs, commits, strict=True)):
             room = str(req.bootstrap_room) if req.bootstrap_room is not None else None
             count = (
                 req.finished_len
                 if req.finished_len is not None
                 else len(req.output_ids)
+            )
+            aborted = (
+                req.finished_reason is not None
+                and req.finished_reason.to_json()["type"] == "abort"
             )
             state = self.binding._epoch_state(req)
             epoch = state.epoch
@@ -233,11 +259,12 @@ class FeatureOutput:
             tokens = _token_slice(req, offset, start + width)
             if width:
                 self.binding.scheduled[req] = epoch
-            fresh_reqs.append(fresh)
+            by_owner.setdefault(req.scorer_owner, []).append((i, fresh))
+            key = self.binding.export_key(req, epoch)
             snapshots.append(
                 RequestSnapshot(
-                    room if self.binding.role != "aggregated" else req.rid,
-                    self.binding.public_rid(req.rid),
+                    key,
+                    key if req.scorer_reprefill else self.binding.public_rid(req.rid),
                     room,
                     epoch,
                     len(req.origin_input_ids),
@@ -246,14 +273,16 @@ class FeatureOutput:
                     width
                     if self.lengths is None
                     else (0 if commit is None else len(commit.token_ids)),
-                    req.finished(),
-                    req.finished_reason is not None
-                    and req.finished_reason.to_json()["type"] == "abort",
+                    req.finished()
+                    or bool(req.scorer_reprefill and commit and commit.token_ids),
+                    aborted,
                     offset,
                     self.binding.supports_inputs(req),
                     req.lora_id,
                     req.rid,
                     state,
+                    req.scorer_owner,
+                    req.scorer_resume_retraction == req.retraction_count,
                 )
             )
         size = sum(
@@ -271,12 +300,17 @@ class FeatureOutput:
         size += sum(
             t.numel() * t.element_size() for t in self.input_origins if t is not None
         )
-        if not self.binding.publisher.submit(
-            lambda: self.messages(snapshots),
-            size,
-            ((req.key, req.epoch) for req in snapshots),
-        ):
-            for req, snap, fresh in zip(batch.reqs, snapshots, fresh_reqs, strict=True):
+        # Each callback retains the batch until its own socket drains. Charge its
+        # full size independently, even when multiple owners share its readback.
+        for owner, indices in by_owner.items():
+            if self.binding.publishers[owner].submit(
+                partial(self.messages, snapshots, owner),
+                size,
+                ((snapshots[i].key, snapshots[i].epoch) for i, _ in indices),
+            ):
+                continue
+            for i, fresh in indices:
+                req, snap = batch.reqs[i], snapshots[i]
                 if snap.finished or (self.binding.role == "prefill" and snap.committed):
                     self.binding.retire(
                         req, snap.key, snap.epoch, snap.engine_rid or snap.rid
@@ -286,38 +320,41 @@ class FeatureOutput:
                     with _state_lock:
                         self.binding.input_seen.discard(snap.engine_rid or snap.rid)
 
-    def messages(self, snapshots):
+    @cached_property
+    def _host_rows(self):
         if self.ready is not None:
             self.ready.synchronize()
-        tokens = self.tokens.cpu().reshape(-1).tolist()
-        if not tokens:
-            return
-        positions = self.positions.cpu().reshape(-1).tolist()
+        tokens = self.tokens.cpu().reshape(-1).numpy()
+        positions = self.positions.cpu().reshape(-1).numpy()
         features = tuple(f.cpu() for f in self.features)
-        origins = self.origins.cpu().reshape(-1, 2).tolist()
+        origins = self.origins.cpu().reshape(-1, 2).numpy()
         history = self.history.cpu().numpy()
-        request_rows = self.request_rows.cpu().reshape(-1).tolist()
+        request_rows = self.request_rows.cpu().reshape(-1).numpy()
         cached = tuple(t for t in self.input_origins if t is not None)
         cached_host = torch.cat(cached).cpu().numpy() if cached else None
-        cached_offset = 0
-        # Materialize each batch once; requests only slice its host buffers.
+        # Each memoryview keeps its backing host tensor alive.
         views = tuple(
             memoryview(f.contiguous().view(torch.uint8).numpy()).cast("B")
             for f in features
         )
-        strides = tuple(f.shape[-1] * f.element_size() for f in features)
+        return tokens, positions, origins, history, request_rows, cached_host, views
+
+    def messages(self, snapshots, owner=None):
+        if not self.tokens.numel():
+            return
+        # Hold the lock only for the common device readback, never for socket IO.
+        with self._readback_lock:
+            tokens, positions, origins, history, request_rows, cached_host, views = (
+                self._host_rows
+            )
+        cached_offset = 0
+        strides = tuple(f.shape[-1] * f.element_size() for f in self.features)
         row_width = self.tokens.numel() // len(snapshots) if snapshots else 0
         offset = 0
         for index, req in enumerate(snapshots):
             cached = self.input_origins[index] if self.input_origins else None
             cached_count = 0 if cached is None else len(cached)
-            input_origins = (
-                cached_host[cached_offset : cached_offset + cached_count]
-                .astype("<i8", copy=False)
-                .tobytes()
-                if cached_count
-                else b""
-            )
+            cached_begin = cached_offset
             cached_offset += cached_count
             if self.lengths is not None:
                 count = self.lengths[index]
@@ -326,14 +363,16 @@ class FeatureOutput:
             else:
                 begin = index * row_width
                 count = min(row_width, req.committed)
-            if req.epoch_state is not None and not req.epoch_state.active:
+            if req.scorer_owner != owner or (
+                req.epoch_state is not None and not req.epoch_state.active
+            ):
                 continue
             # Mixed batches can outlive the preceding decode's final commitment.
             # Keep zero-output prefills, whose prompt history is still cacheable.
             if req.finished and req.output_length > 0 and not req.committed:
                 continue
             stop = begin + count
-            pos = positions[begin:stop]
+            pos = positions[begin:stop].tolist()
             if not pos:
                 continue
             start = pos[0]
@@ -344,7 +383,7 @@ class FeatureOutput:
             ):
                 yield Gap(req.key, max(0, start), self.binding.producer_id, req.epoch)
                 continue
-            ids = tuple(tokens[begin:stop])
+            ids = tuple(tokens[begin:stop].tolist())
             if (
                 ids
                 != req.tokens[
@@ -357,6 +396,13 @@ class FeatureOutput:
                 request_rows[begin], history.shape[1] - min(start, history.shape[1]) :
             ]
             selected_history = tuple(map(tuple, history_row.tolist()))
+            input_origins = (
+                cached_host[cached_begin:cached_offset]
+                .astype("<i8", copy=False)
+                .tobytes()
+                if cached_count
+                else b""
+            )
             yield from self.binding.start(
                 req,
                 start,
@@ -375,7 +421,7 @@ class FeatureOutput:
                     view[begin * stride : stop * stride].tobytes(),
                 )
                 for (name, projector), f, view, stride in zip(
-                    self.binding.projectors, features, views, strides, strict=True
+                    self.binding.projectors, self.features, views, strides, strict=True
                 )
             )
             yield Rows(
@@ -388,7 +434,7 @@ class FeatureOutput:
                 req.epoch,
                 req.rid,
                 req.prompt_len,
-                tuple(map(tuple, origins[begin:stop])),
+                tuple(map(tuple, origins[begin:stop].tolist())),
                 selected_history,
                 req.output_length if req.finished else None,
             )
@@ -501,15 +547,20 @@ class SidecarBinding:
             if envs.SGLANG_RUST_SERVER.get()
             else str
         )
-        self.publisher = (
-            Publisher(
-                cfg.activation_monitor_sidecar_endpoint,
-                self.producer_id,
-                cfg.activation_monitor_sidecar_queue_bytes,
-            )
-            if allocation.tp_rank == 0
-            else None
-        )
+        self.publishers = {}
+        if allocation.tp_rank == 0:
+            if cfg.activation_monitor_sidecar_owners is None:
+                self.publishers[None] = Publisher(
+                    cfg.activation_monitor_sidecar_endpoint,
+                    self.producer_id,
+                    cfg.activation_monitor_sidecar_queue_bytes,
+                )
+            else:
+                self.publishers = owner_publishers(
+                    cfg.activation_monitor_sidecar_owners,
+                    self.producer_id,
+                    cfg.activation_monitor_sidecar_queue_bytes,
+                )
         self.started = {}
         self.scheduled = weakref.WeakKeyDictionary()
         self.epochs = weakref.WeakKeyDictionary()
@@ -525,11 +576,11 @@ class SidecarBinding:
                 for _, p in self.projectors
             ),
         )
-        if self.publisher is not None:
+        if self.publishers:
             _active_binding = self
 
     def on_tap(self, tap_id, hidden):
-        if self.publisher is None:
+        if not self.publishers:
             return
         for (_, projector), buffer in zip(self.projectors, self.buffers, strict=True):
             if tap_id in projector.config.tap_ids:
@@ -626,6 +677,13 @@ class SidecarBinding:
             + slots % self.page_size
         ).clamp_min(0)
 
+    def export_key(self, req, epoch):
+        if req.scorer_reprefill:
+            # Replayed KV needs fresh recurrent history. Keep the producer's
+            # rows separate from already generated tokens still awaiting scores.
+            return f"reprefill:{self.producer_id}:{epoch}"
+        return str(req.bootstrap_room) if self.role != "aggregated" else req.rid
+
     def _epoch_state(self, req):
         previous = self.epochs.get(req)
         if previous is None or previous.retraction_count != req.retraction_count:
@@ -681,7 +739,7 @@ class SidecarBinding:
         self.input_origins = ()
         if (
             self.input_scores
-            and self.publisher is not None
+            and self.publishers
             and batch.forward_mode.is_extend_without_speculative()
             and batch.rids is not None
         ):
@@ -722,7 +780,7 @@ class SidecarBinding:
         self.token_origins.index_copy_(
             0, slots, origins.masked_fill((slots == 0)[:, None], 0)
         )
-        if self.publisher is None:
+        if not self.publishers:
             return current
         for (_, projector), buffer in zip(self.projectors, self.buffers, strict=True):
             projector.finish(buffer[:rows])
@@ -776,7 +834,8 @@ class SidecarBinding:
         if req.token_offset != 0:
             yield Gap(req.key, prefix_len, self.producer_id, req.epoch)
             return
-        yield RequestStart(
+        start_type = ResumeDecode if req.resume_decode else RequestStart
+        yield start_type(
             req.key,
             req.rid,
             req.room,
@@ -820,7 +879,8 @@ def notify_lifecycle(reqs, reason=None):
     for req in reqs:
         if reason is None and not req.finished():
             continue
-        key = str(req.bootstrap_room) if binding.role != "aggregated" else req.rid
+        expected_epoch = binding.scheduled.get(req)
+        key = binding.export_key(req, expected_epoch)
         output_length = (
             req.finished_len if req.finished_len is not None else len(req.output_ids)
         )
@@ -829,7 +889,6 @@ def notify_lifecycle(reqs, reason=None):
             if req.finished_reason.to_json()["type"] == "abort"
             else "finished"
         )
-        expected_epoch = binding.scheduled.get(req)
         admission = None
         if (
             binding.role == "decode"
@@ -855,6 +914,7 @@ def notify_lifecycle(reqs, reason=None):
                 lora_id=req.lora_id,
                 engine_rid=req.rid,
                 epoch_state=state,
+                resume_decode=req.scorer_resume_retraction == req.retraction_count,
             )
             expected_epoch = admission.epoch
             binding.scheduled[req] = expected_epoch
@@ -901,7 +961,9 @@ def notify_lifecycle(reqs, reason=None):
             )
 
         size = 256 + (len(admission.tokens) * 8 if admission is not None else 0)
-        if not binding.publisher.submit(event, size, ((key, expected_epoch),)):
+        if not binding.publishers[req.scorer_owner].submit(
+            event, size, ((key, expected_epoch),)
+        ):
             if admission is not None:
                 binding.scheduled.pop(req, None)
             else:

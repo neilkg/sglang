@@ -36,6 +36,7 @@ from sglang.srt.distributed.communication_tags import P2PTag
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.distributed.pp_sync_window import PPSyncSendWindow
 from sglang.srt.environ import envs
+from sglang.srt.mem_cache.utils import storage_namespace_seed
 from sglang.srt.runtime_context import (
     get_disagg,
     get_spec,
@@ -1006,6 +1007,14 @@ class MetadataBuffers:
             )
         self.output_customized_info_len[idx, 0] = len(payload)
 
+    @staticmethod
+    def scorer_namespace_words(req):
+        # Compare 128 bits of the same owner/tenant namespace as the storage keys.
+        # Each uint32 chunk + 1 fits the room buffer (uint64 or int64), reserving zero
+        # for legacy transfers without adding a transfer buffer or a host sync.
+        digest = storage_namespace_seed(req.extra_key, req.cache_salt)
+        return [int(digest[i : i + 8], 16) + 1 for i in range(0, 32, 8)]
+
     def set_buf(self, req: Req):
         self._set_customized_info(req)
         self.output_ids[req.metadata_buffer_index][0] = req.output_ids[0]
@@ -1092,6 +1101,9 @@ class MetadataBuffers:
                     )
                 else:
                     self.output_dsa_topk_indices[req.metadata_buffer_index].fill_(-1)
+        if getattr(req, "scorer_owner", None) is not None:
+            row = self.bootstrap_room[req.metadata_buffer_index]
+            row[1:5] = row.new_tensor(self.scorer_namespace_words(req))
         # Store bootstrap_room for validation on decode side
         self.bootstrap_room[req.metadata_buffer_index, 0] = (
             req.bootstrap_room if req.bootstrap_room is not None else 0

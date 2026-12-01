@@ -41,6 +41,10 @@ class RequestStart(msgspec.Struct, tag=True, frozen=True, forbid_unknown_fields=
     cache_page_size: Annotated[int, msgspec.Meta(gt=0)] | None = None
 
 
+class ResumeDecode(RequestStart, tag=True):
+    """Continue after PD re-prefill at the next unscored decode position."""
+
+
 class Rows(msgspec.Struct, tag=True, frozen=True, forbid_unknown_fields=True):
     key: str
     start_position: int
@@ -72,7 +76,7 @@ class Gap(msgspec.Struct, tag=True, frozen=True, forbid_unknown_fields=True):
     epoch: int = 0
 
 
-Message = RequestStart | Rows | RequestEnd | Gap
+Message = RequestStart | ResumeDecode | Rows | RequestEnd | Gap
 
 
 class Envelope(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

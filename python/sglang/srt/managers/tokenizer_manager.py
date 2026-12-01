@@ -63,7 +63,10 @@ from sglang.srt.activation_monitors.output import (
     accumulate_monitor_output,
     format_monitor_output,
 )
-from sglang.srt.activation_monitors.request_id import reject_reserved_caller_rids
+from sglang.srt.activation_monitors.request_id import (
+    admit_scorer_owner,
+    reject_reserved_caller_rids,
+)
 from sglang.srt.beam_search.output import (
     build_beam_search_out,
     try_build_beam_search_out_dict,
@@ -1110,7 +1113,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         request: Optional[fastapi.Request] = None,
     ):
         self.auto_create_handle_loop()
-        reject_reserved_caller_rids(obj)
+        if isinstance(obj, GenerateReqInput) and (
+            obj.scorer_owner is not None
+            or get_observability().activation_monitor_sidecar_owners
+        ):
+            await admit_scorer_owner(obj, request)
+        else:
+            reject_reserved_caller_rids(obj)
 
         # Normalize the request
         obj.normalize_batch_and_arguments()
@@ -1968,6 +1977,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 kv_hints=obj.kv_hints,
                 extra_key=obj.extra_key,
                 cache_salt=obj.cache_salt,
+                scorer_owner=obj.scorer_owner,
+                scorer_reprefill=obj.scorer_reprefill,
                 routing_key=obj.routing_key,
                 token_type_ids=token_type_ids,
                 need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,

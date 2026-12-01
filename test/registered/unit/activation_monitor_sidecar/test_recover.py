@@ -231,6 +231,7 @@ class TestRecovery(unittest.TestCase):
         for key, value in (
             ("disaggregation_mode", "decode"),
             ("hicache_storage_backend", "mooncake"),
+            ("activation_monitor_sidecar_owners", {"owner": "ipc:///scorer"}),
             ("dp_size", 2),
             ("attn_dp_size", 2),
             ("pp_size", 2),

@@ -26,7 +26,7 @@ from . import (
     DEFAULT_REQUEST_STATE_BYTES,
     DEFAULT_STATE_STORE_BYTES,
 )
-from .contract import Gap, RequestStart, Rows, decoder
+from .contract import Gap, RequestStart, ResumeDecode, Rows, decoder
 from .delivery import Scores, Snapshot
 from .pending import PendingRows
 from .score_http import ScoreStream, mount_score_routes
@@ -53,6 +53,7 @@ class Request:
     producers: dict[str, int] = field(default_factory=dict)
     cache_page_sizes: dict[str, int | None] = field(default_factory=dict)
     active_producers: set[str] = field(default_factory=set)
+    retracted_at: dict[str, int] = field(default_factory=dict)
     pending_gaps: dict[tuple[str, int], int] = field(default_factory=dict)
     history: list | None = None
     awaiting_prefill: bool = False
@@ -316,6 +317,10 @@ class Sidecar:
                     self._fail(request, f"invalid_features: {error}")
             elif message.reason in ("handed_off", "retracted"):
                 request.active_producers.discard(producer)
+                if message.reason == "retracted":
+                    request.retracted_at[producer] = (
+                        request.prompt_len - 1 + message.output_length
+                    )
             elif message.reason in ("finished", "aborted"):
                 try:
                     self._set_output_length(request, message.output_length)
@@ -355,8 +360,32 @@ class Sidecar:
             if not request.terminal:
                 self._fail(request, "request_id_reused")
             request = None  # Generation may finish before its scores are ready.
+        resume = isinstance(message, ResumeDecode)
+        if resume:
+            producer = message.producer_id
+            previous = request.producers.get(producer) if request else None
+            if previous is not None and message.epoch <= previous:
+                return
+            # Decode can retract immediately after prefill emits the first token,
+            # before its first forward. Otherwise its FIFO must have closed the
+            # previous epoch at exactly this committed output boundary.
+            boundary = (
+                message.prompt_len
+                if previous is None
+                else request.retracted_at.get(producer)
+            )
+            if (
+                message.role != "decode"
+                or message.cached_prefix_len != boundary
+                or (request and message.cached_prefix_len < request.next_position)
+            ):
+                self._fail(
+                    request or self._missing_request(message), "invalid_decode_resume"
+                )
+                return
         if (
-            request is not None
+            not resume
+            and request is not None
             and (
                 request.unavailable == "missing_start"
                 or (request.unavailable == "export_gap" and not request.root)
@@ -405,10 +434,13 @@ class Sidecar:
             )
             if restarted:
                 request.replay_floor = max(request.replay_floor, request.next_position)
-            if restarted or (
+            # For an adjacent resume keep old queued rows. _restore selects the
+            # new computation when it reaches the resumed rows' history origins.
+            rewind = restarted or (
                 request.history is None
                 and message.cached_prefix_len < request.next_position
-            ):
+            )
+            if rewind and not resume:
                 request.next_position = message.cached_prefix_len
                 request.prefix = message.history_origins
                 request.history = None
@@ -417,13 +449,14 @@ class Sidecar:
                 if restarted:
                     request.pending.clear()
                     request.pending_bytes = 0
-            elif request.history is None and message.history_origins:
+            elif not resume and request.history is None and message.history_origins:
                 request.prefix = message.history_origins
         request.aliases.update(aliases | {message.rid})
         self._alias(request, message.rid)
         request.cache_page_sizes[message.producer_id] = message.cache_page_size
         request.producers[message.producer_id] = message.epoch
         request.active_producers.add(message.producer_id)
+        request.retracted_at.pop(message.producer_id, None)
         request.last_seen = self.clock()
         gap = request.pending_gaps.pop((message.producer_id, message.epoch), None)
         request.pending_gaps = {

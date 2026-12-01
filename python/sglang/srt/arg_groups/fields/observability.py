@@ -35,6 +35,13 @@ class Observability(msgspec.Struct):
     activation_monitor_sidecar_endpoint: A[
         Optional[str], "ZMQ endpoint for asynchronous stateful probe features."
     ] = None
+    activation_monitor_sidecar_owners: A[
+        Optional[dict[str, str]],
+        Arg(
+            help="Trusted scorer owner IDs mapped to ZMQ feature endpoints (JSON object).",
+            type_parser=json.loads,
+        ),
+    ] = None
     activation_monitor_sidecar_probes: A[
         Optional[List[dict[str, str]]],
         Arg(

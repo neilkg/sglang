@@ -1538,12 +1538,32 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         rid = payload.get("rid")
         try:
+            options = {}
+            if payload.get("scorer_owner") is not None:
+                from sglang.srt.activation_monitors.request_id import (
+                    rebootstrap_owner_proof,
+                )
+
+                key = get_serving().admin_api_key
+                if not key:
+                    raise ValueError(
+                        "Named scorer PD rebootstrap requires a shared --admin-api-key"
+                    )
+                options["headers"] = {
+                    "X-SGLang-Scorer-Rebootstrap-Proof": rebootstrap_owner_proof(
+                        payload, key
+                    )
+                }
+                options["allow_redirects"] = False
             response = self._get_prefill_recompute_session().post(
                 prefill_url.rstrip("/") + "/generate",
                 json=payload,
                 timeout=self.waiting_timeout,
+                **options,
             )
-            if response.status_code >= 400:
+            if response.status_code >= 400 or (
+                options and not 200 <= response.status_code < 300
+            ):
                 logger.error(
                     "PD rebootstrap prefill failed for rid=%s status=%s body=%s",
                     rid,

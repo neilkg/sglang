@@ -306,6 +306,60 @@ unknown request. If B cannot read the membership file or connect to a listed
 owner, it returns 503. Scores remain available while the owner retains them.
 Without a configured replica file, score reads use the local scorer.
 
+#### Choose a scorer independently of the generation worker
+
+A trusted router can assign a scorer before prefill and use any eligible prefill
+and decode workers. On every Python worker, replace
+`--activation-monitor-sidecar-endpoint` with the same owner-to-feature-endpoint map:
+
+```bash
+--activation-monitor-sidecar-owners '{"489c8830ffcaf9b267f8e8036966e212":"tcp://10.0.0.7:5557","c204257de9cf5173818fb7dc57ae38ff":"tcp://10.0.0.8:5557"}'
+```
+
+These IDs correspond to the advertised score HTTP addresses `10.0.0.7:8001`
+and `10.0.0.8:8001` above. The ID is a 16-byte BLAKE2s digest of the packed
+IP followed by the two-byte big-endian HTTP port, encoded as lowercase hex.
+Point each feature endpoint at one scorer instance.
+
+Pass the chosen ID as `scorer_owner` to `Engine.async_generate`,
+`Engine.generate`, or native HTTP `/generate`. For PD, send the same owner,
+bootstrap room, and original tenant/cache salt to both legs. Use a fresh room
+and request ID for a new attempt. Keep the owner stable for continuations
+that should hit the same prefix. For example, a trusted router can use this
+request body on a non-PD worker:
+
+```json
+{
+  "scorer_owner": "489c8830ffcaf9b267f8e8036966e212",
+  "cache_salt": "tenant-17",
+  "text": "Hello",
+  "sampling_params": {"max_new_tokens": 8}
+}
+```
+
+Explicit HTTP selection requires the worker's admin bearer credential. If
+`--api-key` is also configured, use the normal `Authorization` header for it
+and pass the admin bearer in `X-SGLang-Scorer-Authorization`. An omitted owner
+selects the lexicographically first configured ID. The returned owner-tagged
+request ID works with the existing score GETs, cursors, and replica file.
+With a router-supplied untagged ID, read directly from the selected scorer.
+
+Owners have separate cache namespaces. A foreign prefix misses even for
+identical tokens from the same tenant. Use a separate L3 storage namespace
+from legacy single-endpoint workers during rollout. KV pages carry computation
+IDs. Recurrent history and archived input scores live on the owner, so scorer
+eviction or restart can still leave a KV hit with unavailable scores.
+The worker divides its export queue budget equally across configured owners.
+A slow scorer can cause gaps for its requests while other owners continue.
+
+Run matching engine and scorer builds on all workers. Named owners support the
+Python Engine and native HTTP frontend. Session-owned KV slots bypass the
+owner-scoped lookup and are rejected. Automatic remote re-prefill of text
+requests uses a shared `--admin-api-key` on the PD workers and signs only the
+retry payload. A prefill that also requires a general `--api-key` cannot
+authenticate this internal HTTP retry. LoRA requests cannot use remote
+re-prefill. The single-engine recovery helper cannot restore a scorer fleet.
+
 #### Input-token scores
 
 Input delivery is off by default. Add `--activation-monitor-sidecar-input-scores`

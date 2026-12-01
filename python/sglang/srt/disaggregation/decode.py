@@ -1249,7 +1249,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
         )
         move([decode_req], self.queue)
-        notify_sidecar_decode_admitted(req)
+        if getattr(req, "scorer_owner", None) is None:
+            notify_sidecar_decode_admitted(req)
         return decode_req
 
     def hold_rebootstrap(self, req: Req) -> None:
@@ -3456,7 +3457,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         ) = self.metadata_buffers.get_buf(idx)
 
         # Validate bootstrap_room to detect context corruption
-        actual_room = output_bootstrap_room[0].item()
+        actual_room, *namespace_words = output_bootstrap_room[:5].tolist()
+        owner = getattr(decode_req.req, "scorer_owner", None)
         expected_room = (
             decode_req.req.bootstrap_room
             if decode_req.req.bootstrap_room is not None
@@ -3502,6 +3504,26 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             decode_req.kv_receiver.clear()
             decode_req.kv_receiver = None
             return
+
+        elif (owner is None and any(namespace_words)) or (
+            owner is not None
+            and namespace_words
+            != MetadataBuffers.scorer_namespace_words(decode_req.req)
+        ):
+            prepare_abort(
+                decode_req.req,
+                "Scorer owner or cache namespace mismatch at PD handoff",
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            return
+        if owner is not None:
+            if decode_req.is_rebootstrap:
+                decode_req.req.scorer_resume_retraction = (
+                    decode_req.req.retraction_count
+                )
+            notify_sidecar_decode_admitted(decode_req.req)
 
         self._commit_hicache_local_restore_to_req(decode_req)
 

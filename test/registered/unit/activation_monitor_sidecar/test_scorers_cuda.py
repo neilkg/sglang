@@ -53,6 +53,7 @@ class TestSidecarCuda(unittest.TestCase):
                         {"name": "probe", "checkpoint": str(path)}
                     ],
                     activation_monitor_sidecar_endpoint="tcp://localhost:5557",
+                    activation_monitor_sidecar_owners=None,
                     activation_monitor_sidecar_queue_bytes=1024,
                     activation_monitor_sidecar_input_scores=False,
                 )

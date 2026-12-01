@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import queue
+import re
 import threading
 from collections.abc import Callable, Iterable
 
@@ -12,6 +13,7 @@ import zmq
 from .contract import VERSION, Envelope, Gap, Message, encoder
 
 logger = logging.getLogger(__name__)
+_MIN_JOB_BYTES = 256
 
 
 class Publisher:
@@ -37,7 +39,7 @@ class Publisher:
         requests: Iterable[tuple[str, int]] | None = None,
     ) -> bool:
         # There is no GPU synchronization, serialization or socket operation here.
-        size = max(size, 256)  # Charge queue/callback metadata, even for empty jobs.
+        size = max(size, _MIN_JOB_BYTES)  # Charge metadata even for empty jobs.
         with self._lock:
             if size > self.byte_limit - self._bytes:
                 self._mark_gap(requests)
@@ -111,6 +113,9 @@ class Publisher:
                     with self._lock:
                         self._mark_gap(requests)
                 finally:
+                    # Release the batch captured by the callback before giving
+                    # its capacity back, even when the queue will now be idle.
+                    make_messages = requests = message = None
                     with self._lock:
                         self._bytes -= size
                     self._queue.task_done()
@@ -121,3 +126,38 @@ class Publisher:
     def close(self):
         self._closed.set()
         self._thread.join(timeout=1)
+
+
+def validate_owner_endpoints(endpoints: dict[str, str], byte_limit: int) -> int:
+    if not isinstance(endpoints, dict) or not endpoints:
+        raise ValueError(
+            "Scorer owners require a nonempty map of owner to feature endpoint"
+        )
+    for owner, endpoint in endpoints.items():
+        if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{32}", owner):
+            raise ValueError("A scorer owner must be a 32-character lowercase hex ID")
+        if not isinstance(endpoint, str) or not re.fullmatch(
+            r"(?:tcp|ipc)://.+", endpoint
+        ):
+            raise ValueError(
+                "Scorer feature endpoints require tcp:// or ipc:// addresses"
+            )
+    if len(set(endpoints.values())) != len(endpoints):
+        raise ValueError("Scorer owners require distinct feature endpoints")
+    share = byte_limit // len(endpoints)
+    if share < _MIN_JOB_BYTES:
+        raise ValueError(
+            f"Scorer export requires at least {_MIN_JOB_BYTES} queue bytes per owner"
+        )
+    return share
+
+
+def owner_publishers(
+    endpoints: dict[str, str], producer_id: str, byte_limit: int
+) -> dict[str, Publisher]:
+    """Give each scorer an independent FIFO and a share of the worker budget."""
+    share = validate_owner_endpoints(endpoints, byte_limit)
+    return {
+        owner: Publisher(endpoint, producer_id, share)
+        for owner, endpoint in endpoints.items()
+    }

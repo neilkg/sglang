@@ -56,6 +56,8 @@ def recover(
         raise ValueError(
             "Recovery requires one replica, one attention-DP group, one pipeline stage and one tokenizer worker"
         )
+    if info.get("activation_monitor_sidecar_owners"):
+        raise ValueError("Recovery requires a single scorer endpoint")
     if info.get("hicache_storage_backend"):
         raise ValueError("Recovery refuses L3; coordinate namespace invalidation")
     if info.get("enable_hierarchical_cache") is not False:
