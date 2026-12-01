@@ -53,7 +53,7 @@ class Request:
     producers: dict[str, int] = field(default_factory=dict)
     cache_page_sizes: dict[str, int | None] = field(default_factory=dict)
     active_producers: set[str] = field(default_factory=set)
-    retracted_at: dict[str, int] = field(default_factory=dict)
+    retracted_at: dict[str, int] | None = None
     pending_gaps: dict[tuple[str, int], int] = field(default_factory=dict)
     history: list | None = None
     awaiting_prefill: bool = False
@@ -318,6 +318,8 @@ class Sidecar:
             elif message.reason in ("handed_off", "retracted"):
                 request.active_producers.discard(producer)
                 if message.reason == "retracted":
+                    if request.retracted_at is None:
+                        request.retracted_at = {}
                     request.retracted_at[producer] = (
                         request.prompt_len - 1 + message.output_length
                     )
@@ -349,18 +351,18 @@ class Sidecar:
         request = self.requests.get(message.key)
         aliases = set() if request is None else request.aliases.copy()
         pending_gaps = {} if request is None else request.pending_gaps.copy()
+        resume = isinstance(message, ResumeDecode)
         if request is not None and (
             request.terminal
             or (message.role == "aggregated" and request.end_time is not None)
         ):
-            if message.role != "aggregated":
+            if resume or message.role != "aggregated":
                 if root == request.root and message.prompt_len == request.prompt_len:
                     self._alias(request, message.rid)
                 return  # A delayed PD half must not reopen a completed room.
             if not request.terminal:
                 self._fail(request, "request_id_reused")
             request = None  # Generation may finish before its scores are ready.
-        resume = isinstance(message, ResumeDecode)
         if resume:
             producer = message.producer_id
             previous = request.producers.get(producer) if request else None
@@ -372,10 +374,11 @@ class Sidecar:
             boundary = (
                 message.prompt_len
                 if previous is None
-                else request.retracted_at.get(producer)
+                else (request.retracted_at or {}).get(producer)
             )
             if (
                 message.role != "decode"
+                or message.bootstrap_room is None
                 or message.cached_prefix_len != boundary
                 or (request and message.cached_prefix_len < request.next_position)
             ):
@@ -456,7 +459,8 @@ class Sidecar:
         request.cache_page_sizes[message.producer_id] = message.cache_page_size
         request.producers[message.producer_id] = message.epoch
         request.active_producers.add(message.producer_id)
-        request.retracted_at.pop(message.producer_id, None)
+        if request.retracted_at:
+            request.retracted_at.pop(message.producer_id, None)
         request.last_seen = self.clock()
         gap = request.pending_gaps.pop((message.producer_id, message.epoch), None)
         request.pending_gaps = {
