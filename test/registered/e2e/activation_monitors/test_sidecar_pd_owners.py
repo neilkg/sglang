@@ -38,7 +38,11 @@ class TestSidecarPDOwners(_sidecar.SidecarFixture, CustomTestCase):
         wait_for_http_ready(cls.scorers[1] + "/health", timeout=60, process=process)
         addresses = [urlsplit(url) for url in cls.scorers]
         cls.owners = [_owner_id(addr.hostname, addr.port) for addr in addresses]
-        cls.admin_key = uuid.uuid4().hex
+        cls.routing_key = uuid.uuid4().hex
+        cls.api_key = uuid.uuid4().hex
+        cls.engine_options["activation_monitor_sidecar_default_owner"] = addresses[
+            0
+        ].netloc
         cls.engine_options["activation_monitor_sidecar_owners"] = {
             addresses[0].netloc: endpoint,
             addresses[1].netloc: feature2,
@@ -54,8 +58,6 @@ class TestSidecarPDOwners(_sidecar.SidecarFixture, CustomTestCase):
             max_total_tokens=4096,
             activation_monitor_sidecar_input_scores=True,
             disaggregation_transfer_backend="mooncake",
-            skip_server_warmup=True,
-            admin_api_key=cls.admin_key,
         )
         model = options.pop("model_path")
         args = []
@@ -73,6 +75,8 @@ class TestSidecarPDOwners(_sidecar.SidecarFixture, CustomTestCase):
                 model,
                 url,
                 timeout=180,
+                api_key=cls.api_key,
+                env={"SGLANG_SCORER_ROUTING_KEY": cls.routing_key},
                 other_args=[
                     *args,
                     "--base-gpu-id",
@@ -107,7 +111,10 @@ class TestSidecarPDOwners(_sidecar.SidecarFixture, CustomTestCase):
             response = requests.post(
                 server + "/generate",
                 json=body,
-                headers={"Authorization": f"Bearer {self.admin_key}"},
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "X-SGLang-Scorer-Authorization": f"Bearer {self.routing_key}",
+                },
                 timeout=120,
             )
             response.raise_for_status()

@@ -53,7 +53,7 @@ import zmq.asyncio
 from pydantic import PlainValidator
 
 from sglang.srt.activation_monitors.output import MonitorOutputChunk
-from sglang.srt.activation_monitors.request_id import new_generation_id
+from sglang.srt.activation_monitors.request_id import ScorerRoute, new_generation_id
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
@@ -1346,8 +1346,7 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
     # Whether to return configured activation-monitor scores.
     return_activation_monitors: bool = False
 
-    scorer_owner: Optional[str] = None
-    scorer_reprefill: bool = False
+    scorer_route: Optional[ScorerRoute] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

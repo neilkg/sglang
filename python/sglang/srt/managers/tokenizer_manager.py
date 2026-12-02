@@ -64,6 +64,7 @@ from sglang.srt.activation_monitors.output import (
     format_monitor_output,
 )
 from sglang.srt.activation_monitors.request_id import (
+    ScorerRoute,
     admit_scorer_owner,
     reject_reserved_caller_rids,
 )
@@ -1938,6 +1939,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     hidden_size=self.model_config.hidden_size,
                 )
 
+            route = (
+                ScorerRoute(
+                    owner=obj.scorer_owner,
+                    tenant_salt=obj.cache_salt,
+                    reprefill=obj.scorer_reprefill,
+                )
+                if obj.scorer_owner is not None
+                else None
+            )
             tokenized_obj = self.tokenized_generate_req_type(
                 input_text=input_text,
                 input_ids=input_ids_arr,
@@ -1976,9 +1986,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 priority=obj.priority,
                 kv_hints=obj.kv_hints,
                 extra_key=obj.extra_key,
-                cache_salt=obj.cache_salt,
-                scorer_owner=obj.scorer_owner,
-                scorer_reprefill=obj.scorer_reprefill,
+                cache_salt=route.cache_salt if route else obj.cache_salt,
+                scorer_route=route,
                 routing_key=obj.routing_key,
                 token_type_ids=token_type_ids,
                 need_wait_for_mm_inputs=obj.need_wait_for_mm_inputs,

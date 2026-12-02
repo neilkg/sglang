@@ -1249,7 +1249,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
         )
         move([decode_req], self.queue)
-        if getattr(req, "scorer_owner", None) is None:
+        if getattr(req, "scorer_route", None) is None:
             notify_sidecar_decode_admitted(req)
         return decode_req
 
@@ -3457,6 +3457,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         ) = self.metadata_buffers.get_buf(idx)
 
         req = decode_req.req
+        route = getattr(req, "scorer_route", None)
         actual_room, *namespace_words = output_bootstrap_room[:5].tolist()
         actual_namespace = namespace_words if any(namespace_words) else None
         expected_room = req.bootstrap_room or 0
@@ -3500,19 +3501,19 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             decode_req.kv_receiver.clear()
             decode_req.kv_receiver = None
             return
-        elif actual_namespace != MetadataBuffers.scorer_namespace_words(req):
+        elif actual_namespace != (route.handoff_words(req.lora_id) if route else None):
             prepare_abort(
                 req,
-                "Scorer owner or cache namespace mismatch at PD handoff",
+                "Scorer owner, tenant salt or adapter mismatch at PD handoff",
                 status_code=HTTPStatus.BAD_REQUEST,
             )
             decode_req.kv_receiver.clear()
             decode_req.kv_receiver = None
             return
 
-        if getattr(req, "scorer_owner", None) is not None:
+        if route is not None:
             if decode_req.is_rebootstrap:
-                req.scorer_resume_retraction = req.retraction_count
+                route.resume_retraction = req.retraction_count
             notify_sidecar_decode_admitted(req)
 
         self._commit_hicache_local_restore_to_req(decode_req)

@@ -602,6 +602,7 @@ POSITIONAL_FIELD_ORDER = (
     "activation_monitors",
     "activation_monitor_sidecar_endpoint",
     "activation_monitor_sidecar_owners",
+    "activation_monitor_sidecar_default_owner",
     "activation_monitor_sidecar_probes",
     "activation_monitor_sidecar_queue_bytes",
     "activation_monitor_sidecar_input_scores",

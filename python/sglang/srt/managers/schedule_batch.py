@@ -160,6 +160,7 @@ if TYPE_CHECKING:
     from typing import Any, Dict
 
     from sglang.srt.activation_monitors.output import MonitorOutputBuffer
+    from sglang.srt.activation_monitors.request_id import ScorerRoute
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.dllm.config import DllmConfig
     from sglang.srt.layers.engram_staging import StagedRows
@@ -500,8 +501,7 @@ class Req(ReqDllmMixin):
         cache_salt: Optional[str] = None,
         filler_seed: Optional[int] = None,
         return_activation_monitors: bool = False,
-        scorer_owner: Optional[str] = None,
-        scorer_reprefill: bool = False,
+        scorer_route: Optional[ScorerRoute] = None,
     ):
         # Input and output info
         self.rid = rid
@@ -600,11 +600,9 @@ class Req(ReqDllmMixin):
             ) + lora_id  # lora_id is concatenated to the extra key
 
         self.extra_key = extra_key
-        self.scorer_owner = scorer_owner
-        self.scorer_reprefill = scorer_reprefill
-        self.scorer_resume_retraction: Optional[int] = None
-        self._user_cache_salt = cache_salt or None
-        self.cache_salt = self._base_cache_salt()
+        self.scorer_route = scorer_route
+        self.cache_salt = cache_salt or None
+        self._user_cache_salt = self.cache_salt
         self.lora_id = lora_id
         self.routing_key = routing_key
 
@@ -941,7 +939,7 @@ class Req(ReqDllmMixin):
         """A rebootstrap recomputes the KV from token ids alone."""
         return (
             # Remote re-prefill cannot reproduce adapter activations.
-            (self.scorer_owner is None or self.lora_id is None)
+            (self.scorer_route is None or self.lora_id is None)
             and self.multimodal_inputs is None
             and self.input_embeds is None
             and self.positional_embed_overrides is None
@@ -1057,11 +1055,6 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs.merge(image_inputs)
         self.bind_multimodal_cache_namespace()
 
-    def _base_cache_salt(self):
-        if self.scorer_owner is None:
-            return self._user_cache_salt
-        return f"sglang-scorer-v1:{self.scorer_owner}:{self._user_cache_salt or ''}"
-
     def bind_multimodal_cache_namespace(self) -> None:
         """Protect KV lookup with full identities, not partial pad-token matches.
 
@@ -1076,7 +1069,7 @@ class Req(ReqDllmMixin):
             )
             self.cache_salt = (
                 "sglang-mm-v1:"
-                + structured_digest((self._base_cache_salt(), identities)).hex()
+                + structured_digest((self._user_cache_salt, identities)).hex()
             )
 
     def _extend_session_image_inputs(self, image_inputs):
@@ -1660,7 +1653,7 @@ class Req(ReqDllmMixin):
         decode commit keeps it and ignores the token the prefill samples.
         """
         # TODO: carry multimodal inputs and embeds; such requests are aborted.
-        owner = getattr(self, "scorer_owner", None)
+        route = getattr(self, "scorer_route", None)
         sp = self.sampling_params
         return {
             "input_ids": [int(x) for x in self.origin_input_ids]
@@ -1687,8 +1680,8 @@ class Req(ReqDllmMixin):
             "bootstrap_room": self.bootstrap_room,
             "priority": self.priority,
             "extra_key": self.extra_key,
-            "cache_salt": self._user_cache_salt if owner else self.cache_salt,
-            **({"scorer_owner": owner} if owner else {}),
+            "cache_salt": route.tenant_salt if route else self.cache_salt,
+            **({"scorer_owner": route.owner} if route else {}),
             "routing_key": self.routing_key,
             "routed_dp_rank": self.disagg_prefill_dp_rank,
             "disagg_prefill_dp_rank": self.disagg_prefill_dp_rank,

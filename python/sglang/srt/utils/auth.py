@@ -115,6 +115,17 @@ def _get_auth_level_from_app_and_scope(app: Any, scope: dict) -> AuthLevel:
     return AUTH_LEVELS.get(partial, AuthLevel.NORMAL)
 
 
+def bearer_token_matches(
+    authorization_header: Optional[str], expected_token: Optional[str]
+) -> bool:
+    if not authorization_header or not expected_token:
+        return False
+    kind, _, value = authorization_header.partition(" ")
+    return kind.lower() == "bearer" and secrets.compare_digest(
+        value.encode(), expected_token.encode()
+    )
+
+
 def decide_request_auth(
     *,
     method: str,
@@ -150,23 +161,12 @@ def decide_request_auth(
     ):
         return AuthDecision(allowed=True)
 
-    def _check_bearer_token(
-        authorization_header: Optional[str], expected_token: str
-    ) -> bool:
-        """Check bearer token with constant-time comparison."""
-        if not authorization_header:
-            return False
-        parts = authorization_header.split(" ", 1)
-        if len(parts) != 2 or parts[0].lower() != "bearer":
-            return False
-        return secrets.compare_digest(parts[1], expected_token)
-
     # Force-auth endpoints: only admin_api_key can unlock them; if admin_api_key is unset,
     # reject them unconditionally (explicitly "not allowed").
     if auth_level == AuthLevel.ADMIN_FORCE:
         if not admin_api_key:
             return AuthDecision(allowed=False, error_status_code=403)
-        if not _check_bearer_token(authorization_header, admin_api_key):
+        if not bearer_token_matches(authorization_header, admin_api_key):
             return AuthDecision(allowed=False)
         return AuthDecision(allowed=True)
 
@@ -178,11 +178,11 @@ def decide_request_auth(
     if auth_level == AuthLevel.ADMIN_OPTIONAL:
         if admin_api_key:
             return AuthDecision(
-                allowed=_check_bearer_token(authorization_header, admin_api_key)
+                allowed=bearer_token_matches(authorization_header, admin_api_key)
             )
         elif api_key:
             return AuthDecision(
-                allowed=_check_bearer_token(authorization_header, api_key)
+                allowed=bearer_token_matches(authorization_header, api_key)
             )
         else:
             return AuthDecision(allowed=True)
@@ -191,12 +191,14 @@ def decide_request_auth(
     # - if api_key is configured, require api_key (even if admin_api_key is also configured)
     # - otherwise allow (including the "admin_api_key only" case)
     if api_key:
-        return AuthDecision(allowed=_check_bearer_token(authorization_header, api_key))
+        return AuthDecision(allowed=bearer_token_matches(authorization_header, api_key))
 
     return AuthDecision(allowed=True)
 
 
-def add_api_key_middleware(app, *, get_keys: Callable[[], tuple]):
+def add_api_key_middleware(
+    app, *, get_keys: Callable[[], tuple], authorize_signed_request=None
+):
     """Enforce the endpoint auth levels; `get_keys` returns `(api_key, admin_api_key)` per request."""
     # Import lazily so `decide_request_auth()` can be unit-tested without FastAPI installed.
     from fastapi.responses import ORJSONResponse
@@ -215,16 +217,22 @@ def add_api_key_middleware(app, *, get_keys: Callable[[], tuple]):
                 return
 
             api_key, admin_api_key = get_keys()
+            headers = Headers(scope=scope)
+            auth_level = _get_auth_level_from_app_and_scope(self.fastapi_app, scope)
             decision = decide_request_auth(
                 method=scope.get("method", "GET"),
                 path=scope["path"],
-                authorization_header=Headers(scope=scope).get("Authorization"),
+                authorization_header=headers.get("Authorization"),
                 api_key=api_key,
                 admin_api_key=admin_api_key,
-                auth_level=_get_auth_level_from_app_and_scope(self.fastapi_app, scope),
+                auth_level=auth_level,
             )
 
-            if decision.allowed:
+            if decision.allowed or (
+                auth_level == AuthLevel.NORMAL
+                and authorize_signed_request is not None
+                and authorize_signed_request(scope, headers, api_key)
+            ):
                 await self.app(scope, receive, send)
                 return
 

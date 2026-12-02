@@ -28,11 +28,11 @@ from sglang_activation_monitor_sidecar.contract import (
     Rows,
 )
 from sglang_activation_monitor_sidecar.features import FeatureProjector
-from sglang_activation_monitor_sidecar.transport import (
-    Publisher,
+from sglang_activation_monitor_sidecar.pooled_transport import (
     owner_publishers,
     validate_owner_endpoints,
 )
+from sglang_activation_monitor_sidecar.transport import Publisher
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
@@ -254,27 +254,31 @@ class FeatureOutput:
             tokens = _token_slice(req, offset, start + width)
             if width:
                 self.binding.scheduled[req] = epoch
-            by_owner.setdefault(req.scorer_owner, []).append((i, fresh))
+            route = req.scorer_route
+            owner = route.owner if route else None
+            reprefill = route is not None and route.reprefill
+            by_owner.setdefault(owner, []).append((i, fresh))
             key = self.binding.export_key(req, epoch)
             snapshots.append(
                 RequestSnapshot(
                     key,
-                    key if req.scorer_reprefill else self.binding.public_rid(req.rid),
+                    key if reprefill else self.binding.public_rid(req.rid),
                     room,
                     epoch,
                     len(req.origin_input_ids),
                     tokens,
                     count,
                     width if self.lengths is None else accepted,
-                    req.finished() or (req.scorer_reprefill and accepted > 0),
+                    req.finished() or (reprefill and accepted > 0),
                     aborted,
                     offset,
                     self.binding.supports_inputs(req),
                     req.lora_id,
                     req.rid,
                     state,
-                    req.scorer_owner,
-                    req.scorer_resume_retraction == req.retraction_count,
+                    owner,
+                    route is not None
+                    and route.resume_retraction == req.retraction_count,
                 )
             )
         retained = (
@@ -289,13 +293,13 @@ class FeatureOutput:
         size = sum(t.nbytes for t in retained if t is not None)
         size += sum(512 + len(req.tokens) * 8 for req in snapshots)
         # All destinations retain the same tensors and request snapshots.
-        ticket = object() if len(by_owner) > 1 else None
+        shared = {"ticket": object()} if len(by_owner) > 1 else {}
         for owner, indices in by_owner.items():
             if self.binding.publishers[owner].submit(
                 partial(self.messages, snapshots, owner),
                 size,
                 ((snapshots[i].key, snapshots[i].epoch) for i, _ in indices),
-                ticket=ticket,
+                **shared,
             ):
                 continue
             for i, fresh in indices:
@@ -659,7 +663,7 @@ class SidecarBinding:
         ).clamp_min(0)
 
     def export_key(self, req, epoch):
-        if req.scorer_reprefill:
+        if req.scorer_route is not None and req.scorer_route.reprefill:
             # Recomputed history must not overwrite pending scores for emitted tokens.
             return f"reprefill:{self.producer_id}:{epoch}"
         return str(req.bootstrap_room) if self.role != "aggregated" else req.rid
@@ -859,6 +863,7 @@ def notify_lifecycle(reqs, reason=None):
     for req in reqs:
         if reason is None and not req.finished():
             continue
+        route = req.scorer_route
         expected_epoch = binding.scheduled.get(req)
         key = binding.export_key(req, expected_epoch)
         output_length = (
@@ -894,7 +899,8 @@ def notify_lifecycle(reqs, reason=None):
                 lora_id=req.lora_id,
                 engine_rid=req.rid,
                 epoch_state=state,
-                resume_decode=req.scorer_resume_retraction == req.retraction_count,
+                resume_decode=route is not None
+                and route.resume_retraction == req.retraction_count,
             )
             expected_epoch = admission.epoch
             binding.scheduled[req] = expected_epoch
@@ -941,7 +947,7 @@ def notify_lifecycle(reqs, reason=None):
             )
 
         size = 256 + (len(admission.tokens) * 8 if admission is not None else 0)
-        if not binding.publishers[req.scorer_owner].submit(
+        if not binding.publishers[route.owner if route else None].submit(
             event, size, ((key, expected_epoch),)
         ):
             if admission is not None:

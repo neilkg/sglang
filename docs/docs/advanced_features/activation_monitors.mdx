@@ -308,33 +308,41 @@ Without a configured replica file, score reads use the local scorer.
 
 #### Choose a scorer independently of the generation worker
 
-A trusted router can assign a scorer before prefill and use any eligible prefill
-and decode workers. On every Python worker, replace
-`--activation-monitor-sidecar-endpoint` with the same map from each scorer's
-advertised HTTP address to its feature endpoint:
+A router can select one scorer per request before prefill. Configure each eligible
+prefill and decode worker with the scorers’ advertised HTTP addresses and feature
+endpoints. With multiple scorers, set an explicit default for requests without an
+assignment, including worker health checks and warmup.
 
 ```bash
---activation-monitor-sidecar-owners '{"10.0.0.7:8001":"tcp://10.0.0.7:5557","10.0.0.8:8001":"tcp://10.0.0.8:5557"}'
+--activation-monitor-sidecar-owners '{"10.0.0.7:8001":"tcp://10.0.0.7:5557","10.0.0.8:8001":"tcp://10.0.0.8:5557"}' \
+--activation-monitor-sidecar-default-owner 10.0.0.7:8001
 ```
 
-SGLang derives an ID from each advertised address at startup. Scorers share a
-512 MiB export budget per worker by default. Use
-`--activation-monitor-sidecar-queue-bytes` to adjust it.
+A single entry is its own default. For a fixed scorer, use
+`--activation-monitor-sidecar-endpoint`. Pool members share a 512 MiB export
+budget per publishing worker by default (`--activation-monitor-sidecar-queue-bytes`).
 
-To select a scorer directly, pass its advertised HTTP address as `scorer_owner`
-to `Engine.generate`, `Engine.async_generate`, or `/generate`. For native HTTP,
-set `ADMIN_API_KEY` to the worker's `--admin-api-key`.
+A trusted application can pass the advertised address to `Engine.generate` or
+`Engine.async_generate`. For native HTTP, provision the same `SGLANG_SCORER_ROUTING_KEY`
+on the trusted router and the workers. If the server requires an ordinary API key,
+also send its usual `Authorization` header.
 
 ```bash
 curl http://localhost:30000/generate \
-  -H "Authorization: Bearer $ADMIN_API_KEY" \
+  -H "X-SGLang-Scorer-Authorization: Bearer $SGLANG_SCORER_ROUTING_KEY" \
   -H 'Content-Type: application/json' \
   -d '{"text":"Hello","scorer_owner":"10.0.0.7:8001","sampling_params":{"max_new_tokens":8}}'
 ```
 
-When a router selects the scorer, clients can omit `scorer_owner`. For
-disaggregated serving, the router sends the same owner, bootstrap room, and
-tenant salt (if set) to prefill and decode.
+When a router assigns the scorer, clients can omit `scorer_owner`. Both PD legs
+must receive the same owner, bootstrap room, and original tenant salt. For native
+HTTP retries, configure the same routing key on both legs and the same ordinary
+API key if one is enabled.
+
+To add a scorer, make its destination available on all eligible workers before
+routing requests to it. Keep the default stable across workers. To retire a
+scorer, stop assigning new requests to it, drain its active requests, and keep its
+score-read route until retained results expire. Then remove it from the worker maps.
 
 Use the returned request ID to read scores, or query the selected scorer
 directly if you supplied an untagged ID. Route follow-up requests to the same

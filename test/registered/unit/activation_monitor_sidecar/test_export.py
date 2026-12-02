@@ -1,6 +1,7 @@
 """Commit alignment and loss handling without a model or CUDA device."""
 
 import errno
+import queue
 import tempfile
 import threading
 import time
@@ -25,14 +26,15 @@ from sglang_activation_monitor_sidecar.contract import (
     decoder,
     encoder,
 )
-from sglang_activation_monitor_sidecar.transport import (
-    Publisher,
+from sglang_activation_monitor_sidecar.pooled_transport import (
     owner_publishers,
     validate_owner_endpoints,
 )
+from sglang_activation_monitor_sidecar.transport import Publisher
 from test_features import make_checkpoint, make_linear_checkpoint
 
 from sglang.srt.activation_monitors.base import MonitorAllocation, TapSpec
+from sglang.srt.activation_monitors.request_id import ScorerRoute
 from sglang.srt.activation_monitors.sidecar_binding import (
     FeatureOutput,
     RequestSnapshot,
@@ -228,8 +230,7 @@ class TestExport(unittest.TestCase):
 
     def test_new_admission_and_retraction_have_distinct_epochs(self):
         class Request:
-            scorer_owner = scorer_resume_retraction = None
-            scorer_reprefill = False
+            scorer_route = None
             retraction_count = 0
 
         b, first, second = binding(), Request(), Request()
@@ -273,7 +274,9 @@ class TestExport(unittest.TestCase):
                     "sglang.srt.activation_monitors.sidecar_binding.envs.SGLANG_RUST_SERVER.get",
                     return_value=False,
                 ),
-                patch("sglang.srt.activation_monitors.sidecar_binding.Publisher"),
+                patch(
+                    "sglang.srt.activation_monitors.sidecar_binding.Publisher"
+                ) as fixed_publisher,
                 patch(
                     "sglang.srt.activation_monitors.sidecar_binding._active_binding",
                     None,
@@ -303,6 +306,9 @@ class TestExport(unittest.TestCase):
                         "revision",
                     )
                     self.assertEqual(result.model_id, publishing.model_id)
+                    self.assertIs(
+                        publishing.publishers[None], fixed_publisher.return_value
+                    )
                     self.assertEqual(result.history_window, publishing.history_window)
                     identities.add(result.model_id)
                 self.assertEqual(len(identities), 4)
@@ -378,8 +384,7 @@ class TestExport(unittest.TestCase):
 
     def test_finished_verify_exports_owned_tail_but_not_overlap_or_rejected_rows(self):
         class Request:
-            scorer_owner = scorer_resume_retraction = None
-            scorer_reprefill = False
+            scorer_route = None
             rid, bootstrap_room, retraction_count = "rid", None, 0
             origin_input_ids, output_ids, finished_len = [1, 2, 3], [4, 5, 99], 2
             finished_reason = SimpleNamespace(to_json=lambda: {"type": "length"})
@@ -395,9 +400,7 @@ class TestExport(unittest.TestCase):
                 req, b, jobs = Request(), binding(), []
                 req.owned_kv_len = lambda: owned
                 b.publishers[None] = SimpleNamespace(
-                    submit=lambda job, size, requests, *, ticket: (
-                        jobs.append(job) or True
-                    )
+                    submit=lambda job, size, requests: jobs.append(job) or True
                 )
                 output = feature_output(
                     b,
@@ -512,8 +515,7 @@ class TestExport(unittest.TestCase):
 
     def test_mixed_owner_decode_export_and_retry(self):
         class Req:
-            scorer_resume_retraction = None
-            scorer_reprefill = False
+            scorer_route = None
             retraction_count = 0
             finished_len = finished_reason = None
             lora_id = input_embeds = multimodal_inputs = positional_embed_overrides = (
@@ -529,7 +531,8 @@ class TestExport(unittest.TestCase):
         reqs = []
         for i, (owner, pending) in enumerate(queues.items()):
             req = Req()
-            req.scorer_owner, req.rid, req.bootstrap_room = owner, owner, 40 + i
+            req.scorer_route = ScorerRoute(owner=owner, tenant_salt=None)
+            req.rid, req.bootstrap_room = owner, 40 + i
             req.output_ids = [3 + i, 8, 9]
             reqs.append(req)
             b.publishers[owner] = SimpleNamespace(
@@ -573,7 +576,7 @@ class TestExport(unittest.TestCase):
 
     def test_reprefill_computes_history_separately_from_public_scores(self):
         class Replay:
-            scorer_owner, scorer_reprefill, scorer_resume_retraction = "a", True, None
+            scorer_route = ScorerRoute(owner="a", tenant_salt=None, reprefill=True)
             rid, bootstrap_room, retraction_count = "rid", 7, 0
             origin_input_ids, output_ids, finished_len = [1, 2, 3, 4], [99], 1
             finished_reason = SimpleNamespace(to_json=lambda: {"type": "length"})
@@ -586,7 +589,7 @@ class TestExport(unittest.TestCase):
 
         b, jobs = binding("prefill"), []
         b.publishers["a"] = SimpleNamespace(
-            submit=lambda job, *_, ticket: jobs.append(job) or True
+            submit=lambda job, *_: jobs.append(job) or True
         )
         replay = feature_output(
             b,
@@ -708,8 +711,7 @@ class TestExport(unittest.TestCase):
 
     def test_pd_handoff_only_terminal_is_idempotent_and_retries_queue_failure(self):
         class Req:
-            scorer_owner = scorer_resume_retraction = None
-            scorer_reprefill = False
+            scorer_route = None
             rid, bootstrap_room, retraction_count = "client", 42, 0
             lora_id = "adapter-a"
             origin_input_ids, output_ids, finished_len = [1, 2, 3], [4], 1
@@ -821,9 +823,36 @@ class TestExport(unittest.TestCase):
         self.assertFalse(any(isinstance(event, Rows) for event in events))
 
     def test_queue_overflow_never_materializes(self):
+        publisher = object.__new__(Publisher)
+        publisher.byte_limit = 1024
+        publisher._bytes = 0
+        publisher._lock = threading.Lock()
+        publisher._queue = queue.Queue()
+        publisher._gap = False
+        publisher._gaps, publisher._gap_bytes = set(), 0
+        self.assertTrue(publisher.submit(lambda: (), 1024))
+        self.assertFalse(publisher.submit(lambda: (), 1, ()))
+        self.assertFalse(publisher._gap)
+        self.assertEqual(publisher._gaps, set())
+        self.assertFalse(
+            publisher.submit(
+                lambda: self.fail("must not run on scheduler"), 1, (("lost", 7),)
+            )
+        )
+        self.assertEqual(publisher._gaps, {("lost", 7)})
+        self.assertFalse(publisher._gap)
+        for epoch in range(20):
+            self.assertFalse(publisher.submit(lambda: (), 1, (("lost", epoch),)))
+        self.assertTrue(publisher._gap)
+        self.assertLessEqual(publisher._gap_bytes, publisher.byte_limit)
+        self.assertLessEqual(len(publisher._gaps), 4)
+        self.assertEqual(publisher._bytes, 1024)
+
+    def test_owner_queue_overflow_preserves_order(self):
         with tempfile.TemporaryDirectory() as tmp, zmq.Context() as ctx:
             endpoint = f"ipc://{tmp}/scorer"
-            publisher = Publisher(endpoint, "producer", 1024)
+            owner = "a" * 32
+            publisher = owner_publishers({owner: endpoint}, "producer", 1024)[owner]
             rejected_ran = threading.Event()
             self.addCleanup(publisher.close)
             row = RequestEnd("accepted", "finished", 1, "producer")
@@ -896,15 +925,20 @@ class TestExport(unittest.TestCase):
         receiver.close(linger=0)
         publisher = Publisher(f"tcp://127.0.0.1:{port}", "producer", 1024)
         entered = threading.Event()
+        release = threading.Event()
 
         def messages():
             entered.set()
+            release.wait(2)
             yield Gap("request", 1, "producer")
 
         try:
             self.assertTrue(publisher.submit(messages, 1024))
+            self.assertTrue(entered.wait(1))
             self.assertFalse(publisher.submit(lambda: (), 1024))
-            self.assertFalse(entered.is_set())
+            release.set()
+            time.sleep(0.15)
+            self.assertEqual(publisher._bytes, 1024)
             receiver = context.socket(zmq.PULL)
             receiver.setsockopt(zmq.RCVTIMEO, 2000)
             receiver.bind(f"tcp://127.0.0.1:{port}")
@@ -924,6 +958,7 @@ class TestExport(unittest.TestCase):
                     break
                 self.assertIsNone(event.message.key)
         finally:
+            release.set()
             publisher.close()
             receiver.close(linger=0)
             context.term()
@@ -1058,7 +1093,8 @@ class TestExport(unittest.TestCase):
             ):
                 receiver.rcvtimeo = 4000
                 receiver.bind(endpoint)
-                publisher = Publisher(endpoint, "worker", 2048)
+                owner = "a" * 32
+                publisher = owner_publishers({owner: endpoint}, "worker", 2048)[owner]
                 try:
                     row = RequestEnd("retry", "finished", 1, "worker")
                     self.assertTrue(publisher.submit(lambda: (row,), 256))
@@ -1083,6 +1119,7 @@ class TestExport(unittest.TestCase):
                 self.assertTrue(publisher.submit(lambda: iter([event]), 1))
             time.sleep(0.15)
             self.assertEqual(publisher._bytes, 128 * 256)
+            self.assertFalse(publisher._gap)
             receiver = context.socket(zmq.PULL)
             receiver.setsockopt(zmq.RCVTIMEO, 2000)
             receiver.bind(f"tcp://127.0.0.1:{port}")
@@ -1100,12 +1137,11 @@ class TestExport(unittest.TestCase):
             time.sleep(0.15)
         finally:
             publisher.close()
-        self.assertFalse(publisher._sender.thread.is_alive())
+        self.assertFalse(publisher._thread.is_alive())
 
     def test_host_commit_snapshot_and_prefix_queue_accounting(self):
         class Request:
-            scorer_owner = scorer_resume_retraction = None
-            scorer_reprefill = False
+            scorer_route = None
 
             def finished(self):
                 return False
@@ -1115,7 +1151,7 @@ class TestExport(unittest.TestCase):
         b.public_rid = lambda rid: "public-rid"
         jobs = []
         b.publishers[None] = SimpleNamespace(
-            submit=lambda job, size, requests, *, ticket: (
+            submit=lambda job, size, requests: (
                 jobs.append((job, size, requests)) or True
             )
         )

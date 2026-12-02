@@ -252,13 +252,42 @@ def test_worker_resolves_advertised_addresses_to_scorer_ids():
         device="cuda",
         activation_monitor_sidecar_probes=[{"name": "probe", "checkpoint": "/unused"}],
         activation_monitor_sidecar_owners=endpoints.copy(),
+        activation_monitor_sidecar_default_owner=ipv6,
     )
     config = create_context(server, role="tokenizer").config_bag("observability")
+    assert (
+        config.activation_monitor_sidecar_default_owner
+        == ScoreRoute("fd00::9", 8001, None).owner
+    )
     assert server.activation_monitor_sidecar_owners == endpoints
     assert config.activation_monitor_sidecar_owners == {
         ScoreRoute("10.0.0.7", 8001, None).owner: endpoints[ipv4],
         ScoreRoute("fd00::9", 8001, None).owner: endpoints[ipv6],
     }
+
+
+def test_default_scorer_must_be_unambiguous():
+    endpoints = {"10.0.0.7:8001": "tcp://10.0.0.7:5557"}
+    args = dict(
+        model_path="dummy",
+        device="cuda",
+        activation_monitor_sidecar_probes=[{"name": "probe", "checkpoint": "/unused"}],
+    )
+    cfg = create_context(
+        ServerArgs(**args, activation_monitor_sidecar_owners=endpoints.copy()),
+        role="tokenizer",
+    ).config_bag("observability")
+    assert cfg.activation_monitor_sidecar_default_owner == next(
+        iter(cfg.activation_monitor_sidecar_owners)
+    )
+    endpoints["10.0.0.8:8001"] = "tcp://10.0.0.8:5557"
+    for default in (None, "10.0.0.9:8001"):
+        with pytest.raises(ValueError, match="default-owner|Default scorer"):
+            ServerArgs(
+                **args,
+                activation_monitor_sidecar_owners=endpoints,
+                activation_monitor_sidecar_default_owner=default,
+            ).resolve_once()
 
 
 @pytest.mark.parametrize("addresses", [{}, {"[fd00::9]:8001": "tcp://[fd00::9]:5557"}])

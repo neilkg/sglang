@@ -75,6 +75,7 @@ from fastapi.routing import APIRoute
 from pydantic import ValidationError
 from uvicorn.supervisors.multiprocess import Multiprocess
 
+from sglang.srt.activation_monitors.request_id import authorize_scorer_retry
 from sglang.srt.configs.model_config import load_joint_head_config, load_pointer_head
 from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
@@ -556,7 +557,9 @@ app.include_router(elastic_ep_router)
 
 # Outermost, and registered at import so that tokenizer workers get it too.
 add_api_key_middleware(
-    app, get_keys=lambda: (get_serving().api_key, get_serving().admin_api_key)
+    app,
+    get_keys=lambda: (get_serving().api_key, get_serving().admin_api_key),
+    authorize_signed_request=authorize_scorer_retry,
 )
 
 
