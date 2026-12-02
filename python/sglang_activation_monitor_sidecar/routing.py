@@ -34,11 +34,8 @@ def resolve_owner_endpoints(endpoints: dict[str, str]) -> dict[str, str]:
     for key, endpoint in endpoints.items():
         if not isinstance(key, str):
             raise ValueError("A scorer owner address must be a string")
-        if re.fullmatch(r"[0-9a-f]{32}", key):
-            owner = key
-        else:
-            address = NetworkAddress.parse(key)
-            owner = _owner_id(address.host, address.port)
+        address = NetworkAddress.parse(key)
+        owner = _owner_id(address.host, address.port)
         if owner in resolved:
             raise ValueError(f"Duplicate scorer owner for {key!r}")
         resolved[owner] = endpoint

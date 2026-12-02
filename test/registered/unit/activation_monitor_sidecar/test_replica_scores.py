@@ -242,11 +242,10 @@ def test_only_listed_scorer_addresses_can_receive_a_lookup(address, tmp_path):
 
 
 def test_worker_resolves_advertised_addresses_to_scorer_ids():
-    ipv4, ipv6, legacy = "10.0.0.7:8001", "[fd00::9]:8001", "a" * 32
+    ipv4, ipv6 = "10.0.0.7:8001", "[fd00::9]:8001"
     endpoints = {
         ipv4: "tcp://10.0.0.7:5557",
         ipv6: "tcp://[fd00::9]:5557",
-        legacy: "ipc:///scorer.sock",
     }
     server = ServerArgs(
         model_path="dummy",
@@ -259,8 +258,21 @@ def test_worker_resolves_advertised_addresses_to_scorer_ids():
     assert config.activation_monitor_sidecar_owners == {
         ScoreRoute("10.0.0.7", 8001, None).owner: endpoints[ipv4],
         ScoreRoute("fd00::9", 8001, None).owner: endpoints[ipv6],
-        legacy: endpoints[legacy],
     }
+
+
+@pytest.mark.parametrize("addresses", [{}, {"[fd00::9]:8001": "tcp://[fd00::9]:5557"}])
+def test_worker_rejects_owner_id_in_scorer_configuration(addresses):
+    owner_id = ScoreRoute("10.0.0.7", 8001, None).owner
+    server = ServerArgs(
+        model_path="dummy",
+        activation_monitor_sidecar_owners={
+            **addresses,
+            owner_id: "tcp://10.0.0.7:5557",
+        },
+    )
+    with pytest.raises(ValueError, match=owner_id):
+        server.resolve_once()
 
 
 @pytest.mark.parametrize(
@@ -280,11 +292,13 @@ def test_worker_rejects_invalid_scorer_address(key):
 
 
 def test_worker_rejects_multiple_endpoints_for_one_owner():
-    for alias in ("[fd00:0:0:0:0:0:0:9]:8001", ScoreRoute("fd00::9", 8001, None).owner):
-        with pytest.raises(ValueError, match="Duplicate scorer owner"):
-            routing.resolve_owner_endpoints(
-                {"[fd00::9]:8001": "ipc:///first.sock", alias: "ipc:///second.sock"}
-            )
+    with pytest.raises(ValueError, match="Duplicate scorer owner"):
+        routing.resolve_owner_endpoints(
+            {
+                "[fd00::9]:8001": "ipc:///first.sock",
+                "[fd00:0:0:0:0:0:0:9]:8001": "ipc:///second.sock",
+            }
+        )
 
 
 def test_launcher_uses_private_address_and_preserves_custom_ids(tmp_path, monkeypatch):
