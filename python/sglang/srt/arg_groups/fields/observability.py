@@ -38,7 +38,7 @@ class Observability(msgspec.Struct):
     activation_monitor_sidecar_owners: A[
         Optional[dict[str, str]],
         Arg(
-            help="Trusted scorer owner IDs mapped to ZMQ feature endpoints (JSON object).",
+            help="Map each scorer's advertised HTTP IP:port to its ZMQ feature endpoint (JSON object).",
             type_parser=json.loads,
         ),
     ] = None

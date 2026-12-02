@@ -241,6 +241,52 @@ def test_only_listed_scorer_addresses_can_receive_a_lookup(address, tmp_path):
     assert asyncio.run(other.remote_address("caller-chosen-id")) is None
 
 
+def test_worker_resolves_advertised_addresses_to_scorer_ids():
+    ipv4, ipv6, legacy = "10.0.0.7:8001", "[fd00::9]:8001", "a" * 32
+    endpoints = {
+        ipv4: "tcp://10.0.0.7:5557",
+        ipv6: "tcp://[fd00::9]:5557",
+        legacy: "ipc:///scorer.sock",
+    }
+    server = ServerArgs(
+        model_path="dummy",
+        device="cuda",
+        activation_monitor_sidecar_probes=[{"name": "probe", "checkpoint": "/unused"}],
+        activation_monitor_sidecar_owners=endpoints.copy(),
+    )
+    config = create_context(server, role="tokenizer").config_bag("observability")
+    assert server.activation_monitor_sidecar_owners == endpoints
+    assert config.activation_monitor_sidecar_owners == {
+        ScoreRoute("10.0.0.7", 8001, None).owner: endpoints[ipv4],
+        ScoreRoute("fd00::9", 8001, None).owner: endpoints[ipv6],
+        legacy: endpoints[legacy],
+    }
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "scorer:8001",
+        "0.0.0.0:8001",
+        "[::]:8001",
+        "fd00::9:8001",
+        "10.0.0.7:0",
+        "10.0.0.7:65536",
+    ],
+)
+def test_worker_rejects_invalid_scorer_address(key):
+    with pytest.raises(ValueError):
+        routing.resolve_owner_endpoints({key: "ipc:///scorer.sock"})
+
+
+def test_worker_rejects_multiple_endpoints_for_one_owner():
+    for alias in ("[fd00:0:0:0:0:0:0:9]:8001", ScoreRoute("fd00::9", 8001, None).owner):
+        with pytest.raises(ValueError, match="Duplicate scorer owner"):
+            routing.resolve_owner_endpoints(
+                {"[fd00::9]:8001": "ipc:///first.sock", alias: "ipc:///second.sock"}
+            )
+
+
 def test_launcher_uses_private_address_and_preserves_custom_ids(tmp_path, monkeypatch):
     members = tmp_path / "monitor-replicas"
     publish_members(members, [("192.0.2.10", 8001)])

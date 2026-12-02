@@ -310,14 +310,15 @@ Without a configured replica file, score reads use the local scorer.
 
 A trusted router can assign a scorer before prefill and use any eligible prefill
 and decode workers. On every Python worker, replace
-`--activation-monitor-sidecar-endpoint` with the same owner-to-feature-endpoint map:
+`--activation-monitor-sidecar-endpoint` with the same map from each scorer's
+advertised HTTP address to its feature endpoint:
 
 ```bash
---activation-monitor-sidecar-owners '{"489c8830ffcaf9b267f8e8036966e212":"tcp://10.0.0.7:5557","c204257de9cf5173818fb7dc57ae38ff":"tcp://10.0.0.8:5557"}'
+--activation-monitor-sidecar-owners '{"10.0.0.7:8001":"tcp://10.0.0.7:5557","10.0.0.8:8001":"tcp://10.0.0.8:5557"}'
 ```
 
-Map each scorer's owner ID (derived from its advertised HTTP address) to its
-`--feature-endpoint`. Scorers share a 512 MiB export budget per worker by
+SGLang derives the owner ID at startup. For example, `10.0.0.7:8001` gives the
+`scorer_owner` used below. Scorers share a 512 MiB export budget per worker by
 default. Use `--activation-monitor-sidecar-queue-bytes` to adjust it.
 
 Pass `scorer_owner` to `Engine.generate`, `Engine.async_generate`, or native

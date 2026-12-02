@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.overrides import (
     _page_size_default,
     _pipeline_parallel_overlap_disable,
     _sampling_backend_default,
+    declare_resolution,
     run_post_process_pass,
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
@@ -49,6 +50,17 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     cfg = resolving_view(server_args)
+
+    if cfg.activation_monitor_sidecar_owners is not None:
+        from sglang_activation_monitor_sidecar.routing import resolve_owner_endpoints
+
+        declare_resolution(
+            server_args,
+            "scorer_owner_addresses",
+            activation_monitor_sidecar_owners=resolve_owner_endpoints(
+                cfg.activation_monitor_sidecar_owners
+            ),
+        )
 
     from sglang.srt.arg_groups.validation_hook import validate_removed_options
 

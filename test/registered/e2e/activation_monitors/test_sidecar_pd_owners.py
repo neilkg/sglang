@@ -36,11 +36,13 @@ class TestSidecarPDOwners(_sidecar.SidecarFixture, CustomTestCase):
         process = subprocess.Popen(command)
         cls.addClassCleanup(terminate_and_kill_process_tree, process)
         wait_for_http_ready(cls.scorers[1] + "/health", timeout=60, process=process)
-        cls.owners = [_owner_id("127.0.0.1", urlsplit(s).port) for s in cls.scorers]
+        addresses = [urlsplit(url) for url in cls.scorers]
+        cls.owners = [_owner_id(addr.hostname, addr.port) for addr in addresses]
         cls.admin_key = uuid.uuid4().hex
-        cls.engine_options["activation_monitor_sidecar_owners"] = dict(
-            zip(cls.owners, [endpoint, feature2])
-        )
+        cls.engine_options["activation_monitor_sidecar_owners"] = {
+            addresses[0].netloc: endpoint,
+            addresses[1].netloc: feature2,
+        }
 
     @classmethod
     def setUpClass(cls):

@@ -24,6 +24,27 @@ def _owner_id(host, port):
     return blake2s(ip.packed + port.to_bytes(2, "big"), digest_size=16).hexdigest()
 
 
+def resolve_owner_endpoints(endpoints: dict[str, str]) -> dict[str, str]:
+    """Key the worker's feature destinations by the owner ID used on requests."""
+    from sglang.srt.utils.network import NetworkAddress
+
+    if not isinstance(endpoints, dict) or not endpoints:
+        raise ValueError("Scorer owners require a nonempty address-to-endpoint map")
+    resolved = {}
+    for key, endpoint in endpoints.items():
+        if not isinstance(key, str):
+            raise ValueError("A scorer owner address must be a string")
+        if re.fullmatch(r"[0-9a-f]{32}", key):
+            owner = key
+        else:
+            address = NetworkAddress.parse(key)
+            owner = _owner_id(address.host, address.port)
+        if owner in resolved:
+            raise ValueError(f"Duplicate scorer owner for {key!r}")
+        resolved[owner] = endpoint
+    return resolved
+
+
 def _read_members(lines):
     from sglang.srt.utils.network import NetworkAddress
 
