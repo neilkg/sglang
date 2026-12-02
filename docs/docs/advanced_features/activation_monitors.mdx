@@ -319,9 +319,10 @@ and decode workers. On every Python worker, replace
 Each key is the owner ID SGLang derives from a scorer's advertised HTTP address.
 Each value is that scorer's feature endpoint. The publishing worker opens a socket
 on first use and shares its export queue budget across the configured owners.
-With the default 512 MiB budget, one owner in a pool can queue 256 MiB, or one
-batch up to 448 MiB when its queue is empty. A single scorer can use the full
-budget. A mixed batch counts once against the worker until every destination
+With the default 512 MiB budget, one owner in a pool can queue 256 MiB of
+ordinary work. A large batch can use up to 416 MiB, and the owner can queue
+up to 448 MiB including the following decode rows. A single scorer can use the
+full budget. A mixed batch counts once against the worker until every destination
 releases it. These limits cover queued export work. Socket buffers and host
 readback can use additional memory.
 

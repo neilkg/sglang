@@ -995,11 +995,12 @@ class TestExport(unittest.TestCase):
             a, b, c, d, *idle = publishers.values()
             self.addCleanup(a.close)
             ticket = object()
-            self.assertFalse(idle[0].submit(tuple, 7169))  # Above the 7/8 ceiling.
-            # 6 KiB is above the 4 KiB steady ceiling, but fits as one batch.
+            self.assertFalse(idle[0].submit(tuple, 6657))  # Largest job is 6.5 KiB.
+            self.assertTrue(a.submit(tuple, 256))  # A start before the large batch.
             self.assertTrue(a.submit(tuple, 6144, ticket=ticket))
             self.assertTrue(b.submit(tuple, 6144, ticket=ticket))
-            self.assertFalse(a.submit(tuple, 256))
+            self.assertTrue(a.submit(tuple, 768))  # Later decode and ends still fit.
+            self.assertFalse(a.submit(tuple, 256))  # Combined lane ceiling is 7 KiB.
             self.assertFalse(c.submit(tuple, 6144))  # A different backing cannot fit.
             self.assertTrue(d.submit(tuple, 512))
 

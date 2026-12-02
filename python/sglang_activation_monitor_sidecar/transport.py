@@ -144,11 +144,10 @@ class Publisher:
         self.endpoint = endpoint
         self._sender = _sender or _Sender(producer_id, byte_limit)
         self.byte_limit = byte_limit // 2 if _multiple else byte_limit
-        self._burst = (
-            byte_limit - max(_MIN_JOB_BYTES, byte_limit // 8)
-            if _multiple
-            else byte_limit
-        )
+        reserve = max(_MIN_JOB_BYTES, byte_limit // 8) if _multiple else 0
+        self._burst = byte_limit - reserve
+        # Leave room behind a large cached prefill for decode rows and ends.
+        self._max_job = max(self.byte_limit, self._burst - reserve // 2)
         self._bytes = 0
         self._queue = deque()
         self._current = self._messages = self._payload = None
@@ -173,8 +172,16 @@ class Publisher:
         with sender.condition:
             if sender.closed or self._failed:
                 return False
-            ceiling = self.byte_limit if self._bytes else self._burst
-            accepted = self._bytes + size <= ceiling and sender.charge(job)
+            ceiling = (
+                self._burst
+                if max(size, self._bytes) > self.byte_limit
+                else self.byte_limit
+            )
+            accepted = (
+                size <= self._max_job
+                and self._bytes + size <= ceiling
+                and sender.charge(job)
+            )
             if accepted:
                 self._queue.append(job)
                 self._bytes += size
