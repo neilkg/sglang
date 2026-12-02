@@ -50,7 +50,7 @@ class Observability(msgspec.Struct):
         ),
     ] = None
     activation_monitor_sidecar_queue_bytes: A[
-        int, "Maximum bytes retained by the nonblocking probe feature exporter."
+        int, "Byte budget for queued probe feature batches per publishing worker."
     ] = 512 << 20
     activation_monitor_sidecar_input_scores: A[
         bool, "Retain input-token scores and export cached input computation IDs."

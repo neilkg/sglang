@@ -1,6 +1,6 @@
 """Commit alignment and loss handling without a model or CUDA device."""
 
-import queue
+import errno
 import tempfile
 import threading
 import time
@@ -395,7 +395,9 @@ class TestExport(unittest.TestCase):
                 req, b, jobs = Request(), binding(), []
                 req.owned_kv_len = lambda: owned
                 b.publishers[None] = SimpleNamespace(
-                    submit=lambda job, size, requests: jobs.append(job) or True
+                    submit=lambda job, size, requests, *, ticket: (
+                        jobs.append(job) or True
+                    )
                 )
                 output = feature_output(
                     b,
@@ -531,7 +533,9 @@ class TestExport(unittest.TestCase):
             req.output_ids = [3 + i, 8, 9]
             reqs.append(req)
             b.publishers[owner] = SimpleNamespace(
-                submit=lambda job, size, requests, q=pending: q.append(job) or True
+                submit=lambda job, size, requests, *, ticket=None, q=pending: (
+                    q.append((job, ticket)) or True
+                )
             )
         # A commits one row, B commits two. Neither may see the other's padding.
         output = feature_output(
@@ -545,22 +549,24 @@ class TestExport(unittest.TestCase):
             SimpleNamespace(output_index=1, token_ids=ids) for ids in ([8], [8, 9])
         ]
         output.consume(SimpleNamespace(reqs=reqs), commits)
+        self.assertIsNotNone(queues["a"][0][1])
+        self.assertIs(queues["a"][0][1], queues["b"][0][1])
         # Drain in the opposite order to admission; each callback has a stable owner.
         for owner, expected in (("b", (4, 8)), ("a", (3,))):
-            start, rows = queues[owner].pop()()
+            start, rows = queues[owner].pop()[0]()
             self.assertEqual((start.rid, rows.rid), (owner, owner))
             self.assertEqual((rows.start_position, rows.token_ids), (2, expected))
             self.assertEqual(rows.key, "40" if owner == "a" else "41")
         with patch("sglang.srt.activation_monitors.sidecar_binding._active_binding", b):
             notify_lifecycle([reqs[0]], "retracted")
-        (end,) = queues["a"].pop()()
+        (end,) = queues["a"].pop()[0]()
         self.assertEqual((end.key, end.reason), ("40", "retracted"))
         reqs[0].retraction_count += 1
         again = feature_output(
             b, (torch.ones(1, 2),), torch.tensor([3]), torch.tensor([2]), None
         )
         again.consume(SimpleNamespace(reqs=reqs[:1]), commits[:1])
-        start, rows = queues["a"].pop()()
+        start, rows = queues["a"].pop()[0]()
         self.assertGreater(start.epoch, end.epoch)
         self.assertEqual((start.rid, rows.key), ("a", "40"))
         self.assertEqual(queues["b"], [])
@@ -580,7 +586,7 @@ class TestExport(unittest.TestCase):
 
         b, jobs = binding("prefill"), []
         b.publishers["a"] = SimpleNamespace(
-            submit=lambda job, *_: jobs.append(job) or True
+            submit=lambda job, *_, ticket: jobs.append(job) or True
         )
         replay = feature_output(
             b,
@@ -815,30 +821,26 @@ class TestExport(unittest.TestCase):
         self.assertFalse(any(isinstance(event, Rows) for event in events))
 
     def test_queue_overflow_never_materializes(self):
-        publisher = object.__new__(Publisher)
-        publisher.byte_limit = 1024
-        publisher._bytes = 0
-        publisher._lock = threading.Lock()
-        publisher._queue = queue.Queue()
-        publisher._gap = False
-        publisher._gaps, publisher._gap_bytes = set(), 0
-        self.assertTrue(publisher.submit(lambda: (), 1024))
-        self.assertFalse(publisher.submit(lambda: (), 1, ()))
-        self.assertFalse(publisher._gap)
-        self.assertEqual(publisher._gaps, set())
-        self.assertFalse(
-            publisher.submit(
-                lambda: self.fail("must not run on scheduler"), 1, (("lost", 7),)
-            )
-        )
-        self.assertEqual(publisher._gaps, {("lost", 7)})
-        self.assertFalse(publisher._gap)
-        for epoch in range(20):
-            self.assertFalse(publisher.submit(lambda: (), 1, (("lost", epoch),)))
-        self.assertTrue(publisher._gap)
-        self.assertLessEqual(publisher._gap_bytes, publisher.byte_limit)
-        self.assertLessEqual(len(publisher._gaps), 4)
-        self.assertEqual(publisher._bytes, 1024)
+        with tempfile.TemporaryDirectory() as tmp, zmq.Context() as ctx:
+            endpoint = f"ipc://{tmp}/scorer"
+            publisher = Publisher(endpoint, "producer", 1024)
+            rejected_ran = threading.Event()
+            self.addCleanup(publisher.close)
+            row = RequestEnd("accepted", "finished", 1, "producer")
+            self.assertTrue(publisher.submit(lambda: (row,), 1024))
+            for epoch in range(20):
+                self.assertFalse(
+                    publisher.submit(rejected_ran.set, 256, (("lost", epoch),))
+                )
+            with ctx.socket(zmq.PULL) as receiver:
+                receiver.rcvtimeo = 3000
+                receiver.bind(endpoint)
+                self.assertEqual(decoder.decode(receiver.recv()).message, row)
+                # Excessive loss coalesces to a single producer-wide gap.
+                self.assertEqual(
+                    decoder.decode(receiver.recv()).message, Gap(None, 0, "producer")
+                )
+            self.assertFalse(rejected_ran.is_set())
 
     def test_callback_failure_is_scoped_after_partial_export(self):
         context = zmq.Context()
@@ -894,20 +896,15 @@ class TestExport(unittest.TestCase):
         receiver.close(linger=0)
         publisher = Publisher(f"tcp://127.0.0.1:{port}", "producer", 1024)
         entered = threading.Event()
-        release = threading.Event()
 
         def messages():
             entered.set()
-            release.wait(2)
             yield Gap("request", 1, "producer")
 
         try:
             self.assertTrue(publisher.submit(messages, 1024))
-            self.assertTrue(entered.wait(1))
             self.assertFalse(publisher.submit(lambda: (), 1024))
-            release.set()
-            time.sleep(0.15)
-            self.assertEqual(publisher._bytes, 1024)
+            self.assertFalse(entered.is_set())
             receiver = context.socket(zmq.PULL)
             receiver.setsockopt(zmq.RCVTIMEO, 2000)
             receiver.bind(f"tcp://127.0.0.1:{port}")
@@ -927,7 +924,6 @@ class TestExport(unittest.TestCase):
                     break
                 self.assertIsNone(event.message.key)
         finally:
-            release.set()
             publisher.close()
             receiver.close(linger=0)
             context.term()
@@ -939,6 +935,7 @@ class TestExport(unittest.TestCase):
             {"bad": "ipc://a"},
             {a: "http://a"},
             {a: "tcp://"},
+            {a: "tcp://127.0.0.1"},
             {a: "ipc://a", b: "ipc://a"},
         ):
             with self.subTest(endpoints=endpoints), self.assertRaises(ValueError):
@@ -964,9 +961,6 @@ class TestExport(unittest.TestCase):
                     )
 
                 try:
-                    self.assertEqual(
-                        sum(p.byte_limit for p in publishers.values()), 2048
-                    )
                     self.assertTrue(send(cold_owner, "cold-1"))
                     self.assertTrue(send(cold_owner, "cold-2"))
                     self.assertFalse(send(cold_owner, "cold-lost"))
@@ -994,6 +988,86 @@ class TestExport(unittest.TestCase):
                     for publisher in publishers.values():
                         publisher.close()
 
+    def test_shared_budget_charges_a_mixed_batch_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            endpoints = {f"{i:032x}": f"ipc://{tmp}/{i}" for i in range(500)}
+            publishers = owner_publishers(endpoints, "worker", 8192)
+            a, b, c, d, *idle = publishers.values()
+            self.addCleanup(a.close)
+            ticket = object()
+            self.assertFalse(idle[0].submit(tuple, 7169))  # Above the 7/8 ceiling.
+            # 6 KiB is above the 4 KiB steady ceiling, but fits as one batch.
+            self.assertTrue(a.submit(tuple, 6144, ticket=ticket))
+            self.assertTrue(b.submit(tuple, 6144, ticket=ticket))
+            self.assertFalse(a.submit(tuple, 256))
+            self.assertFalse(c.submit(tuple, 6144))  # A different backing cannot fit.
+            self.assertTrue(d.submit(tuple, 512))
+
+    def test_socket_error_isolated_to_one_owner(self):
+        with tempfile.TemporaryDirectory() as tmp, zmq.Context() as ctx:
+            bad, good = "a" * 32, "b" * 32
+            endpoints = {bad: f"ipc://{tmp}/bad", good: f"ipc://{tmp}/good"}
+            good_row = RequestEnd("healthy", "finished", 1, "worker")
+            connect = zmq.Socket.connect
+            failed = threading.Event()
+
+            def connect_one(socket, address):
+                if address == endpoints[bad]:
+                    failed.set()
+                    raise zmq.ZMQError(zmq.EINVAL)
+                return connect(socket, address)
+
+            with (
+                ctx.socket(zmq.PULL) as receiver,
+                patch.object(zmq.Socket, "connect", connect_one),
+            ):
+                receiver.rcvtimeo = 3000
+                receiver.bind(endpoints[good])
+                publishers = owner_publishers(endpoints, "worker", 4096)
+                try:
+                    self.assertTrue(publishers[bad].submit(tuple, 1024))
+                    self.assertTrue(failed.wait(2))
+                    for sequence in range(2):
+                        self.assertTrue(
+                            publishers[good].submit(lambda: (good_row,), 256)
+                        )
+                        event = decoder.decode(receiver.recv())
+                        self.assertEqual(
+                            (event.sequence, event.message), (sequence, good_row)
+                        )
+                    self.assertFalse(publishers[bad].submit(tuple, 256))
+                finally:
+                    publishers[good].close()
+
+    def test_transient_send_error_retries_same_envelope(self):
+        with tempfile.TemporaryDirectory() as tmp, zmq.Context() as ctx:
+            endpoint = f"ipc://{tmp}/scorer"
+            send = zmq.Socket.send
+            attempts = []
+
+            def fail_once(socket, payload, flags):
+                attempts.append(payload)
+                if len(attempts) == 1:
+                    raise zmq.ZMQError(errno.ENOMEM)
+                return send(socket, payload, flags)
+
+            with (
+                ctx.socket(zmq.PULL) as receiver,
+                patch.object(zmq.Socket, "send", fail_once),
+            ):
+                receiver.rcvtimeo = 4000
+                receiver.bind(endpoint)
+                publisher = Publisher(endpoint, "worker", 2048)
+                try:
+                    row = RequestEnd("retry", "finished", 1, "worker")
+                    self.assertTrue(publisher.submit(lambda: (row,), 256))
+                    frame = receiver.recv()
+                    self.assertEqual(attempts, [frame, frame])
+                    envelope = decoder.decode(frame)
+                    self.assertEqual((envelope.sequence, envelope.message), (0, row))
+                finally:
+                    publisher.close()
+
     def test_transport_delay_preserves_rows_and_close_interrupts_wait(self):
         context = zmq.Context()
         receiver = context.socket(zmq.PULL)
@@ -1008,7 +1082,6 @@ class TestExport(unittest.TestCase):
                 self.assertTrue(publisher.submit(lambda: iter([event]), 1))
             time.sleep(0.15)
             self.assertEqual(publisher._bytes, 128 * 256)
-            self.assertFalse(publisher._gap)
             receiver = context.socket(zmq.PULL)
             receiver.setsockopt(zmq.RCVTIMEO, 2000)
             receiver.bind(f"tcp://127.0.0.1:{port}")
@@ -1026,7 +1099,7 @@ class TestExport(unittest.TestCase):
             time.sleep(0.15)
         finally:
             publisher.close()
-        self.assertFalse(publisher._thread.is_alive())
+        self.assertFalse(publisher._sender.thread.is_alive())
 
     def test_host_commit_snapshot_and_prefix_queue_accounting(self):
         class Request:
@@ -1041,7 +1114,7 @@ class TestExport(unittest.TestCase):
         b.public_rid = lambda rid: "public-rid"
         jobs = []
         b.publishers[None] = SimpleNamespace(
-            submit=lambda job, size, requests: (
+            submit=lambda job, size, requests, *, ticket: (
                 jobs.append((job, size, requests)) or True
             )
         )

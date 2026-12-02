@@ -288,12 +288,14 @@ class FeatureOutput:
         )
         size = sum(t.nbytes for t in retained if t is not None)
         size += sum(512 + len(req.tokens) * 8 for req in snapshots)
-        # Each owner can retain the entire batch until its queue drains.
+        # All destinations retain the same tensors and request snapshots.
+        ticket = object() if len(by_owner) > 1 else None
         for owner, indices in by_owner.items():
             if self.binding.publishers[owner].submit(
                 partial(self.messages, snapshots, owner),
                 size,
                 ((snapshots[i].key, snapshots[i].epoch) for i, _ in indices),
+                ticket=ticket,
             ):
                 continue
             for i, fresh in indices:
