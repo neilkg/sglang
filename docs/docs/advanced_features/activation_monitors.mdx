@@ -317,21 +317,14 @@ advertised HTTP address to its feature endpoint:
 --activation-monitor-sidecar-owners '{"10.0.0.7:8001":"tcp://10.0.0.7:5557","10.0.0.8:8001":"tcp://10.0.0.8:5557"}'
 ```
 
-SGLang derives the owner ID at startup. For example, `10.0.0.7:8001` gives the
-`scorer_owner` used below. Scorers share a 512 MiB export budget per worker by
-default. Use `--activation-monitor-sidecar-queue-bytes` to adjust it.
+SGLang derives an ID from each advertised address at startup. Scorers share a
+512 MiB export budget per worker by default. Use
+`--activation-monitor-sidecar-queue-bytes` to adjust it.
 
-Pass `scorer_owner` to `Engine.generate`, `Engine.async_generate`, or native
-HTTP `/generate`. For disaggregated serving, pass the same owner and bootstrap
-room to prefill and decode, along with the same tenant salt if you use one.
-
-```json
-{
-  "scorer_owner": "489c8830ffcaf9b267f8e8036966e212",
-  "text": "Hello",
-  "sampling_params": {"max_new_tokens": 8}
-}
-```
+The router passes the selected ID as `scorer_owner` to `Engine.generate`,
+`Engine.async_generate`, or native HTTP `/generate`. Clients using the router
+can omit this field. For disaggregated serving, the router sends the same owner,
+bootstrap room, and tenant salt (if set) to prefill and decode.
 
 Use the returned request ID to read scores, or query the selected scorer
 directly if you supplied an untagged ID. Route follow-up requests to the same
