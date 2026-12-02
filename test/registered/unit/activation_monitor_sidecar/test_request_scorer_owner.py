@@ -8,6 +8,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 import torch
 from pydantic import TypeAdapter
+from sglang_activation_monitor_sidecar.routing import request_owner
+
 from sglang.srt.activation_monitors.request_id import (
     admit_scorer_owner,
     scorer_rebootstrap_options,
@@ -22,7 +24,6 @@ from sglang.srt.mem_cache.utils import get_storage_hash_str
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang_activation_monitor_sidecar.routing import request_owner
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
