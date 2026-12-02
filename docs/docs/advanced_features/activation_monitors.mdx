@@ -316,15 +316,9 @@ and decode workers. On every Python worker, replace
 --activation-monitor-sidecar-owners '{"489c8830ffcaf9b267f8e8036966e212":"tcp://10.0.0.7:5557","c204257de9cf5173818fb7dc57ae38ff":"tcp://10.0.0.8:5557"}'
 ```
 
-Each key is the owner ID SGLang derives from a scorer's advertised HTTP address.
-Each value is that scorer's feature endpoint. The publishing worker opens a socket
-on first use and shares its export queue budget across the configured owners.
-With the default 512 MiB budget, one owner in a pool can queue 256 MiB of
-ordinary work. A large batch can use up to 416 MiB, and the owner can queue
-up to 448 MiB including the following decode rows. A single scorer can use the
-full budget. A mixed batch counts once against the worker until every destination
-releases it. These limits cover queued export work. Socket buffers and host
-readback can use additional memory.
+Map each scorer's owner ID (derived from its advertised HTTP address) to its
+`--feature-endpoint`. Scorers share a 512 MiB export budget per worker by
+default. Use `--activation-monitor-sidecar-queue-bytes` to adjust it.
 
 Pass `scorer_owner` to `Engine.generate`, `Engine.async_generate`, or native
 HTTP `/generate`. For disaggregated serving, pass the same owner and bootstrap
