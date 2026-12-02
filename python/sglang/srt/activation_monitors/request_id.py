@@ -1,4 +1,4 @@
-"""Use the scorer owner resolved by the launcher for server-generated IDs."""
+"""Scorer ownership for request admission, generated IDs, and PD retries."""
 
 import hmac
 import json
@@ -13,6 +13,7 @@ from sglang.srt.runtime_context import (
 
 _OWNER_TAG = "am1_"
 _RESERVED_PREFIXES = (_OWNER_TAG, f"chatcmpl-{_OWNER_TAG}", f"cmpl-{_OWNER_TAG}")
+_REBOOTSTRAP_PROOF_HEADER = "x-sglang-scorer-rebootstrap-proof"
 
 
 def _score_owner():
@@ -52,13 +53,26 @@ def reject_reserved_caller_rids(obj, *, named=False, trusted_owner=None):
             )
 
 
-def rebootstrap_owner_proof(payload, key):
-    # The prefill host is supplied at admission. Never send the admin credential
-    # there: this proof authorizes only this exact rebootstrap request.
+def _rebootstrap_owner_proof(payload, key):
     body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hmac.digest(
         key.encode(), b"sglang-scorer-rebootstrap-v1\0" + body, "sha256"
     ).hex()
+
+
+def scorer_rebootstrap_options(payload: dict) -> dict:
+    if payload.get("scorer_owner") is None:
+        return {}
+    key = get_serving().admin_api_key
+    if not key:
+        raise ValueError(
+            "Named scorer PD rebootstrap requires a shared --admin-api-key"
+        )
+    # Authorize only this payload, without forwarding the key or following redirects.
+    return {
+        "headers": {_REBOOTSTRAP_PROOF_HEADER: _rebootstrap_owner_proof(payload, key)},
+        "allow_redirects": False,
+    }
 
 
 async def admit_scorer_owner(obj, request):
@@ -76,14 +90,14 @@ async def admit_scorer_owner(obj, request):
         auth = request.headers.get(
             "x-sglang-scorer-authorization"
         ) or request.headers.get("authorization")
-        proof = request.headers.get("x-sglang-scorer-rebootstrap-proof")
+        proof = request.headers.get(_REBOOTSTRAP_PROOF_HEADER)
         if proof:
             body = await request.json()
             if (
                 not key
                 or any(header.startswith("x-override-") for header in request.headers)
                 or not hmac.compare_digest(
-                    proof.encode(), rebootstrap_owner_proof(body, key).encode()
+                    proof.encode(), _rebootstrap_owner_proof(body, key).encode()
                 )
             ):
                 raise ValueError("Invalid trusted scorer rebootstrap proof")

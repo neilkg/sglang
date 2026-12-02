@@ -602,7 +602,6 @@ class Req(ReqDllmMixin):
         self.extra_key = extra_key
         self.scorer_owner = scorer_owner
         self.scorer_reprefill = scorer_reprefill
-        # Set on the decode leg only after a verified remote re-prefill handoff.
         self.scorer_resume_retraction: Optional[int] = None
         self._user_cache_salt = cache_salt or None
         self.cache_salt = self._base_cache_salt()
@@ -941,8 +940,7 @@ class Req(ReqDllmMixin):
     def resumable_by_rebootstrap(self) -> bool:
         """A rebootstrap recomputes the KV from token ids alone."""
         return (
-            # The rebootstrap payload has no adapter to reconstruct a named
-            # owner's LoRA activations on the prefill worker.
+            # Remote re-prefill cannot reproduce adapter activations.
             (self.scorer_owner is None or self.lora_id is None)
             and self.multimodal_inputs is None
             and self.input_embeds is None
@@ -1062,8 +1060,6 @@ class Req(ReqDllmMixin):
     def _base_cache_salt(self):
         if self.scorer_owner is None:
             return self._user_cache_salt
-        # Both radix and HiCache storage already scope prefixes by cache_salt.
-        # Owner IDs have a fixed width. The entire caller salt remains opaque.
         return f"sglang-scorer-v1:{self.scorer_owner}:{self._user_cache_salt or ''}"
 
     def bind_multimodal_cache_namespace(self) -> None:

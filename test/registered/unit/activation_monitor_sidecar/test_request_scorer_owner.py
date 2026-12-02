@@ -10,7 +10,7 @@ import torch
 from pydantic import TypeAdapter
 from sglang.srt.activation_monitors.request_id import (
     admit_scorer_owner,
-    rebootstrap_owner_proof,
+    scorer_rebootstrap_options,
 )
 from sglang.srt.disaggregation.decode import DecodeRequest, DecodeTransferQueue
 from sglang.srt.disaggregation.utils import MetadataBuffers
@@ -105,10 +105,23 @@ def test_radix_and_storage_hash_preserve_owner_and_tenant():
 
 
 @pytest.mark.parametrize(
-    ("owner", "salt"), [(B, "tenant"), (A, "different"), (A, "tenant")]
+    ("prefill_owner", "decode_owner", "salt"),
+    [
+        (A, B, "tenant"),
+        (A, A, "different"),
+        (A, A, "tenant"),
+        (None, A, "tenant"),
+        (A, None, "tenant"),
+    ],
 )
-def test_pd_validates_namespace_before_resuming(owner, salt):
-    p, d = req(A), req(owner, salt)
+def test_pd_validates_namespace_before_resuming(
+    prefill_owner, decode_owner, salt, monkeypatch
+):
+    p, d = req(prefill_owner), req(decode_owner, salt)
+    admitted = Mock()
+    monkeypatch.setattr(
+        "sglang.srt.disaggregation.decode.notify_sidecar_decode_admitted", admitted
+    )
     p.output_ids.append(17)
     p.metadata_buffer_index = 0
     queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
@@ -122,10 +135,12 @@ def test_pd_validates_namespace_before_resuming(owner, salt):
     handoff = DecodeRequest(d, receiver, metadata_buffer_index=0, is_rebootstrap=True)
     queue._commit_transfer_to_req(handoff)
     receiver.clear.assert_called_once()
-    if owner == A and salt == "tenant":
+    if prefill_owner == decode_owner and salt == "tenant":
+        admitted.assert_called_once_with(d)
         assert d.finished_reason is None
         assert d.scorer_resume_retraction == 2
     else:
+        admitted.assert_not_called()
         assert "cache namespace mismatch" in d.finished_reason.message
         assert d.scorer_resume_retraction is None
     assert list(d.output_ids) == [99]
@@ -140,14 +155,18 @@ def test_rebootstrap_preserves_salt_and_authenticates_only_original_payload():
     assert d.resumable_by_rebootstrap
     d.lora_id = "adapter"
     assert not d.resumable_by_rebootstrap
-    proof = rebootstrap_owner_proof(payload, "admin")
-    request = SimpleNamespace(
-        headers={"x-sglang-scorer-rebootstrap-proof": proof},
-        json=AsyncMock(return_value=payload),
-    )
+    assert scorer_rebootstrap_options({}) == {}
+    with get_context().override_server_args(admin_api_key=None):
+        with pytest.raises(ValueError, match="admin-api-key"):
+            scorer_rebootstrap_options(payload)
     with get_context().override_server_args(
         activation_monitor_sidecar_owners={B: "ipc://b"}, admin_api_key="admin"
     ):
+        options = scorer_rebootstrap_options(payload)
+        assert options["allow_redirects"] is False
+        request = SimpleNamespace(
+            headers=options["headers"], json=AsyncMock(return_value=payload)
+        )
         obj = TypeAdapter(GenerateReqInput).validate_python(
             {**payload, "scorer_reprefill": True}
         )

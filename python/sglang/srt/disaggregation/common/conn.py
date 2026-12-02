@@ -27,6 +27,7 @@ import torch.distributed as dist
 import zmq
 from aiohttp import web
 
+from sglang.srt.activation_monitors.request_id import scorer_rebootstrap_options
 from sglang.srt.disaggregation.base.conn import (
     BaseKVBootstrapServer,
     BaseKVManager,
@@ -1538,23 +1539,7 @@ class CommonKVManager(BaseKVManager):
     ) -> None:
         rid = payload.get("rid")
         try:
-            options = {}
-            if payload.get("scorer_owner") is not None:
-                from sglang.srt.activation_monitors.request_id import (
-                    rebootstrap_owner_proof,
-                )
-
-                key = get_serving().admin_api_key
-                if not key:
-                    raise ValueError(
-                        "Named scorer PD rebootstrap requires a shared --admin-api-key"
-                    )
-                options["headers"] = {
-                    "X-SGLang-Scorer-Rebootstrap-Proof": rebootstrap_owner_proof(
-                        payload, key
-                    )
-                }
-                options["allow_redirects"] = False
+            options = scorer_rebootstrap_options(payload)
             response = self._get_prefill_recompute_session().post(
                 prefill_url.rstrip("/") + "/generate",
                 json=payload,

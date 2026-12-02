@@ -66,10 +66,8 @@ class ProbeConfig(msgspec.Struct, forbid_unknown_fields=True):
 
 
 def validate_configuration(config):
-    probes, endpoint = (
-        config.activation_monitor_sidecar_probes,
-        config.activation_monitor_sidecar_endpoint,
-    )
+    probes = config.activation_monitor_sidecar_probes
+    endpoint = config.activation_monitor_sidecar_endpoint
     owners = config.activation_monitor_sidecar_owners
     if owners is not None:
         if endpoint is not None:
@@ -243,11 +241,8 @@ class FeatureOutput:
                 + (commit.output_index if commit is not None else count)
                 - 1
             )
-            width = (
-                self.lengths[i]
-                if self.lengths is not None
-                else (0 if commit is None else len(commit.token_ids))
-            )
+            accepted = len(commit.token_ids) if commit is not None else 0
+            width = self.lengths[i] if self.lengths is not None else accepted
             if self.lengths is None and width and req.finished():
                 # Verify can retain the final visible token's KV, although its
                 # score predicts a token beyond the public output boundary.
@@ -270,11 +265,8 @@ class FeatureOutput:
                     len(req.origin_input_ids),
                     tokens,
                     count,
-                    width
-                    if self.lengths is None
-                    else (0 if commit is None else len(commit.token_ids)),
-                    req.finished()
-                    or bool(req.scorer_reprefill and commit and commit.token_ids),
+                    width if self.lengths is None else accepted,
+                    req.finished() or (req.scorer_reprefill and accepted > 0),
                     aborted,
                     offset,
                     self.binding.supports_inputs(req),
@@ -285,23 +277,18 @@ class FeatureOutput:
                     req.scorer_resume_retraction == req.retraction_count,
                 )
             )
-        size = sum(
-            t.numel() * t.element_size()
-            for t in (
-                *self.features,
-                self.tokens,
-                self.positions,
-                self.origins,
-                self.history,
-                self.request_rows,
-            )
+        retained = (
+            *self.features,
+            self.tokens,
+            self.positions,
+            self.origins,
+            self.history,
+            self.request_rows,
+            *self.input_origins,
         )
+        size = sum(t.nbytes for t in retained if t is not None)
         size += sum(512 + len(req.tokens) * 8 for req in snapshots)
-        size += sum(
-            t.numel() * t.element_size() for t in self.input_origins if t is not None
-        )
-        # Each callback retains the batch until its own socket drains. Charge its
-        # full size independently, even when multiple owners share its readback.
+        # Each owner can retain the entire batch until its queue drains.
         for owner, indices in by_owner.items():
             if self.binding.publishers[owner].submit(
                 partial(self.messages, snapshots, owner),
@@ -326,23 +313,21 @@ class FeatureOutput:
             self.ready.synchronize()
         tokens = self.tokens.cpu().reshape(-1).numpy()
         positions = self.positions.cpu().reshape(-1).numpy()
-        features = tuple(f.cpu() for f in self.features)
         origins = self.origins.cpu().reshape(-1, 2).numpy()
         history = self.history.cpu().numpy()
         request_rows = self.request_rows.cpu().reshape(-1).numpy()
         cached = tuple(t for t in self.input_origins if t is not None)
         cached_host = torch.cat(cached).cpu().numpy() if cached else None
-        # Each memoryview keeps its backing host tensor alive.
         views = tuple(
-            memoryview(f.contiguous().view(torch.uint8).numpy()).cast("B")
-            for f in features
+            memoryview(f.cpu().contiguous().view(torch.uint8).numpy()).cast("B")
+            for f in self.features
         )
         return tokens, positions, origins, history, request_rows, cached_host, views
 
     def messages(self, snapshots, owner=None):
         if not self.tokens.numel():
             return
-        # Hold the lock only for the common device readback, never for socket IO.
+        # Concurrent publishers share one readback.
         with self._readback_lock:
             tokens, positions, origins, history, request_rows, cached_host, views = (
                 self._host_rows
@@ -403,12 +388,7 @@ class FeatureOutput:
                 if cached_count
                 else b""
             )
-            yield from self.binding.start(
-                req,
-                start,
-                selected_history,
-                input_origins,
-            )
+            yield from self.binding.start(req, start, selected_history, input_origins)
             if not req.supported_inputs:
                 yield Gap(req.key, 0, self.binding.producer_id, req.epoch)
                 continue
@@ -549,17 +529,16 @@ class SidecarBinding:
         )
         self.publishers = {}
         if allocation.tp_rank == 0:
-            if cfg.activation_monitor_sidecar_owners is None:
+            owners = cfg.activation_monitor_sidecar_owners
+            queue_bytes = cfg.activation_monitor_sidecar_queue_bytes
+            if owners is None:
+                endpoint = cfg.activation_monitor_sidecar_endpoint
                 self.publishers[None] = Publisher(
-                    cfg.activation_monitor_sidecar_endpoint,
-                    self.producer_id,
-                    cfg.activation_monitor_sidecar_queue_bytes,
+                    endpoint, self.producer_id, queue_bytes
                 )
             else:
                 self.publishers = owner_publishers(
-                    cfg.activation_monitor_sidecar_owners,
-                    self.producer_id,
-                    cfg.activation_monitor_sidecar_queue_bytes,
+                    owners, self.producer_id, queue_bytes
                 )
         self.started = {}
         self.scheduled = weakref.WeakKeyDictionary()
@@ -679,8 +658,7 @@ class SidecarBinding:
 
     def export_key(self, req, epoch):
         if req.scorer_reprefill:
-            # Replayed KV needs fresh recurrent history. Keep the producer's
-            # rows separate from already generated tokens still awaiting scores.
+            # Recomputed history must not overwrite pending scores for emitted tokens.
             return f"reprefill:{self.producer_id}:{epoch}"
         return str(req.bootstrap_room) if self.role != "aggregated" else req.rid
 

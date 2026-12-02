@@ -1008,10 +1008,10 @@ class MetadataBuffers:
         self.output_customized_info_len[idx, 0] = len(payload)
 
     @staticmethod
-    def scorer_namespace_words(req):
-        # Compare 128 bits of the same owner/tenant namespace as the storage keys.
-        # Each uint32 chunk + 1 fits the room buffer (uint64 or int64), reserving zero
-        # for legacy transfers without adding a transfer buffer or a host sync.
+    def scorer_namespace_words(req: Req) -> list[int] | None:
+        if getattr(req, "scorer_owner", None) is None:
+            return None
+        # Offset each word of the 128-bit namespace so zero means unowned.
         digest = storage_namespace_seed(req.extra_key, req.cache_salt)
         return [int(digest[i : i + 8], 16) + 1 for i in range(0, 32, 8)]
 
@@ -1101,9 +1101,9 @@ class MetadataBuffers:
                     )
                 else:
                     self.output_dsa_topk_indices[req.metadata_buffer_index].fill_(-1)
-        if getattr(req, "scorer_owner", None) is not None:
+        if (namespace := self.scorer_namespace_words(req)) is not None:
             row = self.bootstrap_room[req.metadata_buffer_index]
-            row[1:5] = row.new_tensor(self.scorer_namespace_words(req))
+            row[1:5] = row.new_tensor(namespace)
         # Store bootstrap_room for validation on decode side
         self.bootstrap_room[req.metadata_buffer_index, 0] = (
             req.bootstrap_room if req.bootstrap_room is not None else 0
