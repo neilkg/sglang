@@ -69,7 +69,7 @@ class TestSidecarPDOwners(_sidecar.SidecarFixture, CustomTestCase):
                 )
         cls.servers = []
         for gpu, role in enumerate(("prefill", "prefill", "decode")):
-            url = f"http://127.0.0.1:{find_available_port(40000 + gpu * 1000)}"
+            url = f"http://127.0.0.1:{find_available_port(11000 + gpu * 1000)}"
             bootstrap = find_available_port(47000 + gpu * 1000)
             process = popen_launch_pd_server(
                 model,
