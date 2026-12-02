@@ -321,10 +321,20 @@ SGLang derives an ID from each advertised address at startup. Scorers share a
 512 MiB export budget per worker by default. Use
 `--activation-monitor-sidecar-queue-bytes` to adjust it.
 
-The router passes the selected ID as `scorer_owner` to `Engine.generate`,
-`Engine.async_generate`, or native HTTP `/generate`. Clients using the router
-can omit this field. For disaggregated serving, the router sends the same owner,
-bootstrap room, and tenant salt (if set) to prefill and decode.
+To select a scorer directly, pass its advertised HTTP address as `scorer_owner`
+to `Engine.generate`, `Engine.async_generate`, or `/generate`. For native HTTP,
+set `ADMIN_API_KEY` to the worker's `--admin-api-key`.
+
+```bash
+curl http://localhost:30000/generate \
+  -H "Authorization: Bearer $ADMIN_API_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Hello","scorer_owner":"10.0.0.7:8001","sampling_params":{"max_new_tokens":8}}'
+```
+
+When a router selects the scorer, clients can omit `scorer_owner`. For
+disaggregated serving, the router sends the same owner, bootstrap room, and
+tenant salt (if set) to prefill and decode.
 
 Use the returned request ID to read scores, or query the selected scorer
 directly if you supplied an untagged ID. Route follow-up requests to the same

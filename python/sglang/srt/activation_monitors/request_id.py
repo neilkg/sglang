@@ -76,10 +76,17 @@ def scorer_rebootstrap_options(payload: dict) -> dict:
 
 
 async def admit_scorer_owner(obj, request):
+    from sglang_activation_monitor_sidecar.routing import owner_id_from_address
+
     from sglang.srt.utils.auth import AuthLevel, decide_request_auth
 
     owners = get_observability().activation_monitor_sidecar_owners
     owner = obj.scorer_owner
+    if owners and isinstance(owner, str) and ":" in owner:
+        try:
+            owner = owner_id_from_address(owner)
+        except ValueError:
+            raise ValueError("Unknown scorer_owner") from None
     if owner is not None and (
         not isinstance(owner, str) or not owners or owner not in owners
     ):

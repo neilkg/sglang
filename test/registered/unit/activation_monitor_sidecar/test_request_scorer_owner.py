@@ -64,6 +64,36 @@ def test_trusted_owner_and_tagged_id():
             asyncio.run(admit_scorer_owner(obj, None))
 
 
+@pytest.mark.parametrize(
+    ("address", "owner_id"),
+    [
+        ("10.0.0.7:8001", "489c8830ffcaf9b267f8e8036966e212"),
+        ("[fd00::9]:8001", "b728347217963954a1120776cfb2f56d"),
+    ],
+)
+def test_trusted_scorer_address_normalizes_before_tagging(address, owner_id):
+    with get_context().override_server_args(
+        activation_monitor_sidecar_owners={
+            "0" * 32: "ipc://default",
+            owner_id: "ipc://scorer",
+        },
+        admin_api_key="admin",
+    ):
+        request = SimpleNamespace(headers={"authorization": "Bearer regular"})
+        untrusted = GenerateReqInput(text="x", scorer_owner=address)
+        with pytest.raises(ValueError, match="trusted"):
+            asyncio.run(admit_scorer_owner(untrusted, request))
+        request.headers["authorization"] = "Bearer admin"
+        obj = GenerateReqInput(text="x", scorer_owner=address)
+        asyncio.run(admit_scorer_owner(obj, request))
+        assert obj.scorer_owner == owner_id
+        obj.normalize_batch_and_arguments()
+        assert request_owner(obj.rid) == owner_id
+        unlisted = GenerateReqInput(text="x", scorer_owner="10.0.0.7:8002")
+        with pytest.raises(ValueError, match="Unknown"):
+            asyncio.run(admit_scorer_owner(unlisted, request))
+
+
 def req(owner, salt="tenant", extra="group"):
     return Req(
         "rid",
