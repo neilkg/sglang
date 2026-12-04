@@ -335,6 +335,10 @@ curl http://localhost:30000/generate \
   -d '{"text":"Hello","scorer_owner":"10.0.0.7:8001","sampling_params":{"max_new_tokens":8}}'
 ```
 
+If all scorers are unavailable, a trusted router can send `scorer_owner: "unscored"`
+to both PD workers. Generation continues in a separate cache namespace and the
+worker skips feature export for that request.
+
 When a router assigns the scorer, clients can omit `scorer_owner`. Both PD legs
 must receive the same owner, bootstrap room, and original tenant salt. For native
 HTTP retries, configure the same routing key on both legs and the same ordinary

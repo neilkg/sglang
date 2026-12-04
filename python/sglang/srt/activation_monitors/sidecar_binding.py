@@ -34,6 +34,7 @@ from sglang_activation_monitor_sidecar.pooled_transport import (
 )
 from sglang_activation_monitor_sidecar.transport import Publisher
 
+from sglang.srt.activation_monitors.request_id import UNSCORED_OWNER
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.kv.layout.mha import MHAView
@@ -221,6 +222,18 @@ class FeatureOutput:
         snapshots = []
         by_owner = {}
         for i, (req, commit) in enumerate(zip(batch.reqs, commits, strict=True)):
+            route = req.scorer_route
+            if route is not None and route.owner == UNSCORED_OWNER:
+                # Preserve batch offsets for scored neighbors.
+                snapshots.append(None)
+                if req.finished() or (
+                    self.binding.role == "prefill"
+                    and commit is not None
+                    and commit.token_ids
+                ):
+                    with _state_lock:
+                        self.binding.input_seen.discard(req.rid)
+                continue
             room = str(req.bootstrap_room) if req.bootstrap_room is not None else None
             count = (
                 req.finished_len
@@ -254,7 +267,6 @@ class FeatureOutput:
             tokens = _token_slice(req, offset, start + width)
             if width:
                 self.binding.scheduled[req] = epoch
-            route = req.scorer_route
             owner = route.owner if route else None
             reprefill = route is not None and route.reprefill
             by_owner.setdefault(owner, []).append((i, fresh))
@@ -281,6 +293,8 @@ class FeatureOutput:
                     and route.resume_retraction == req.retraction_count,
                 )
             )
+        if not by_owner:
+            return
         retained = (
             *self.features,
             self.tokens,
@@ -291,7 +305,7 @@ class FeatureOutput:
             *self.input_origins,
         )
         size = sum(t.nbytes for t in retained if t is not None)
-        size += sum(512 + len(req.tokens) * 8 for req in snapshots)
+        size += sum(512 + len(req.tokens) * 8 for req in snapshots if req is not None)
         # All destinations retain the same tensors and request snapshots.
         shared = {"ticket": object()} if len(by_owner) > 1 else {}
         for owner, indices in by_owner.items():
@@ -353,9 +367,11 @@ class FeatureOutput:
                 offset += count
             else:
                 begin = index * row_width
-                count = min(row_width, req.committed)
-            if req.scorer_owner != owner or (
-                req.epoch_state is not None and not req.epoch_state.active
+                count = min(row_width, req.committed) if req is not None else 0
+            if (
+                req is None
+                or req.scorer_owner != owner
+                or (req.epoch_state is not None and not req.epoch_state.active)
             ):
                 continue
             # Mixed batches can outlive the preceding decode's final commitment.
@@ -864,6 +880,10 @@ def notify_lifecycle(reqs, reason=None):
         if reason is None and not req.finished():
             continue
         route = req.scorer_route
+        if route is not None and route.owner == UNSCORED_OWNER:
+            with _state_lock:
+                binding.input_seen.discard(req.rid)
+            continue
         expected_epoch = binding.scheduled.get(req)
         key = binding.export_key(req, expected_epoch)
         output_length = (

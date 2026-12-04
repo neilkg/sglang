@@ -14,6 +14,9 @@ from sglang.srt.runtime_context import (
     get_serving,
 )
 
+# Trusted routers use this reserved route when no scorer is ready.
+UNSCORED_OWNER = "unscored"
+
 _OWNER_TAG = "am1_"
 _RESERVED_PREFIXES = (_OWNER_TAG, f"chatcmpl-{_OWNER_TAG}", f"cmpl-{_OWNER_TAG}")
 _REBOOTSTRAP_PROOF_HEADER = "x-sglang-scorer-rebootstrap-proof"
@@ -145,7 +148,9 @@ async def validate_scorer_owner(obj, request):
         except ValueError:
             raise ValueError("Unknown scorer_owner") from None
     if owner is not None and (
-        not isinstance(owner, str) or not owners or owner not in owners
+        not isinstance(owner, str)
+        or not owners
+        or (owner != UNSCORED_OWNER and owner not in owners)
     ):
         raise ValueError("Unknown scorer_owner")
     if request is not None:

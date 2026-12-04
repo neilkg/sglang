@@ -10,6 +10,7 @@ from pydantic import TypeAdapter
 from sglang_activation_monitor_sidecar.routing import request_owner
 
 from sglang.srt.activation_monitors.request_id import (
+    UNSCORED_OWNER,
     admit_scorer_owner,
     scorer_rebootstrap_options,
 )
@@ -49,6 +50,11 @@ def test_trusted_owner_and_tagged_id():
         request = SimpleNamespace(headers={"authorization": "Bearer regular"})
         with pytest.raises(ValueError, match="trusted"):
             asyncio.run(admit_scorer_owner(obj, request))
+        unscored = GenerateReqInput(text="x", scorer_owner=UNSCORED_OWNER)
+        with pytest.raises(ValueError, match="trusted"):
+            asyncio.run(admit_scorer_owner(unscored, request))
+        asyncio.run(admit_scorer_owner(unscored, None))  # Trusted Python Engine.
+        assert unscored.scorer_owner == UNSCORED_OWNER
         request.headers["x-sglang-scorer-authorization"] = "Bearer admin"
         with pytest.raises(ValueError, match="trusted"):
             asyncio.run(admit_scorer_owner(obj, request))

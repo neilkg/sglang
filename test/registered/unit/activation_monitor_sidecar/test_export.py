@@ -34,7 +34,7 @@ from sglang_activation_monitor_sidecar.transport import Publisher
 from test_features import make_checkpoint, make_linear_checkpoint
 
 from sglang.srt.activation_monitors.base import MonitorAllocation, TapSpec
-from sglang.srt.activation_monitors.request_id import ScorerRoute
+from sglang.srt.activation_monitors.request_id import UNSCORED_OWNER, ScorerRoute
 from sglang.srt.activation_monitors.sidecar_binding import (
     FeatureOutput,
     RequestSnapshot,
@@ -573,6 +573,19 @@ class TestExport(unittest.TestCase):
         self.assertGreater(start.epoch, end.epoch)
         self.assertEqual((start.rid, rows.key), ("a", "40"))
         self.assertEqual(queues["b"], [])
+
+        # With A unscored, B must still read its own batch rows.
+        reqs[0].scorer_route = ScorerRoute(owner=UNSCORED_OWNER, tenant_salt=None)
+        b.input_seen.add(reqs[0].rid)
+        output.consume(SimpleNamespace(reqs=reqs), commits)
+        messages = list(queues["b"].pop()[0]())
+        self.assertEqual(
+            [msg.token_ids for msg in messages if isinstance(msg, Rows)], [(4, 8)]
+        )
+        with patch("sglang.srt.activation_monitors.sidecar_binding._active_binding", b):
+            notify_lifecycle(reqs[:1], "retracted")
+        self.assertNotIn(reqs[0].rid, b.input_seen)
+        self.assertFalse(queues["a"])
 
     def test_reprefill_computes_history_separately_from_public_scores(self):
         class Replay:
