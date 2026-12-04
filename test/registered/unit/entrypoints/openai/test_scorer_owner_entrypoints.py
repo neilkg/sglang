@@ -94,12 +94,14 @@ def serving_stack(monkeypatch):
 def test_every_owner_aware_entrypoint_has_a_round_trip():
     routes = set()
     for prefix, route in _iter_leaf_routes(http_server.app.routes):
-        for param in getattr(getattr(route, "dependant", None), "body_params", []):
-            model = param.field_info.annotation
-            if "scorer_owner" in getattr(
-                model, "model_fields", {}
-            ) or "scorer_owner" in getattr(model, "__dataclass_fields__", {}):
-                routes.add(prefix + route.path)
+        body = getattr(route, "body_field", None)
+        if body is None:
+            continue
+        model = body.field_info.annotation
+        if "scorer_owner" in getattr(
+            model, "model_fields", {}
+        ) or "scorer_owner" in getattr(model, "__dataclass_fields__", {}):
+            routes.add(prefix + route.path)
     assert routes == HTTP_CASES.keys()
     assert {
         name
