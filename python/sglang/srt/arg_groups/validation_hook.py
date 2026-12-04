@@ -301,6 +301,7 @@ def check_server_args(server_args: Any):
     if (
         cfg.activation_monitor_sidecar_probes
         or cfg.activation_monitor_sidecar_endpoint is not None
+        or cfg.activation_monitor_sidecar_owners is not None
         or cfg.activation_monitor_sidecar_input_scores
     ):
         from sglang.srt.activation_monitors.sidecar_binding import (

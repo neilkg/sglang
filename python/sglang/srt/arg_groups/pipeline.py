@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.overrides import (
     _page_size_default,
     _pipeline_parallel_overlap_disable,
     _sampling_backend_default,
+    declare_resolution,
     run_post_process_pass,
 )
 from sglang.srt.arg_groups.resolution_hooks import run_hook
@@ -49,6 +50,37 @@ def run_resolution_pipeline(server_args: Any) -> None:
     )
 
     cfg = resolving_view(server_args)
+
+    if cfg.activation_monitor_sidecar_owners is not None:
+        from sglang_activation_monitor_sidecar.routing import (
+            owner_id_from_address,
+            resolve_owner_endpoints,
+        )
+
+        owners = resolve_owner_endpoints(cfg.activation_monitor_sidecar_owners)
+        default = cfg.activation_monitor_sidecar_default_owner
+        if default is None:
+            if len(owners) != 1:
+                raise ValueError(
+                    "--activation-monitor-sidecar-default-owner is required with multiple scorers"
+                )
+            default = next(iter(owners))
+        else:
+            default = owner_id_from_address(default)
+            if default not in owners:
+                raise ValueError(
+                    "Default scorer must be in --activation-monitor-sidecar-owners"
+                )
+        declare_resolution(
+            server_args,
+            "scorer_owner_addresses",
+            activation_monitor_sidecar_owners=owners,
+            activation_monitor_sidecar_default_owner=default,
+        )
+    elif cfg.activation_monitor_sidecar_default_owner is not None:
+        raise ValueError(
+            "--activation-monitor-sidecar-default-owner requires a scorer pool"
+        )
 
     from sglang.srt.arg_groups.validation_hook import validate_removed_options
 
@@ -118,9 +150,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
     # Reject an explicitly enabled but incompatible hardware runtime before
     # model path resolution, downloads, or the dummy-model short circuit.
     from sglang.srt.arg_groups.parallel_hook import validate_prefill_cp_platform
-    from sglang.srt.arg_groups.platform_hook import (
-        handle_hardware_runtime_validation,
-    )
+    from sglang.srt.arg_groups.platform_hook import handle_hardware_runtime_validation
 
     run_hook(validate_prefill_cp_platform, server_args)
     run_hook(handle_hardware_runtime_validation, server_args)
@@ -394,9 +424,7 @@ def run_resolution_pipeline(server_args: Any) -> None:
 
     # needs the resolved CUDA-graph, attention-backend and speculative settings
     from sglang.srt.kernel_plugins.amd.binding import handle_monokernel
-    from sglang.srt.kernel_plugins.nvidia.binding import (
-        handle_nvidia_megakernel,
-    )
+    from sglang.srt.kernel_plugins.nvidia.binding import handle_nvidia_megakernel
 
     # first, so a server with both kernel flags gets every reason in one error
     run_hook(handle_nvidia_megakernel, server_args)

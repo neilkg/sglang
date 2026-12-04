@@ -17,7 +17,9 @@ from sglang_activation_monitor_sidecar.contract import (
     Gap,
     RequestEnd,
     RequestStart,
+    ResumeDecode,
     Rows,
+    decoder,
     encoder,
 )
 from sglang_activation_monitor_sidecar.delivery import Scores
@@ -121,8 +123,9 @@ def start(
     input_scores=False,
     input_origins=(),
     cache_page_size=None,
+    kind=RequestStart,
 ):
-    message = RequestStart(
+    message = kind(
         key,
         key if rid is None else rid,
         key if role != "aggregated" else None,
@@ -148,6 +151,11 @@ def start(
                     max(0, len(prefix) - service.history_window), len(prefix)
                 )
             ),
+        )
+    if kind is ResumeDecode:
+        assert (
+            decoder.decode(encoder.encode(Envelope(VERSION, 0, message))).message
+            == message
         )
     send(service, message)
 
@@ -233,6 +241,7 @@ def rows(
     epoch=0,
     features=None,
     output_length=None,
+    history_origins=(),
 ):
     values = torch.tensor(features or tokens, dtype=torch.float32).reshape(-1, 1)
     feature = FeatureArray(
@@ -249,6 +258,7 @@ def rows(
             producer,
             epoch,
             output_length=output_length,
+            history_origins=history_origins,
         ),
     )
 
@@ -436,6 +446,81 @@ def test_retraction_rebuilds_carry_without_rewriting_delivered_scores(service, c
     rows(service, 2, [3, 4, 5], epoch=1, features=[30, 40, 50] if changed else None)
     finish(service, 3, epoch=1)
     assert scores(service) == [[6.0], [10.0], [123.0 if changed else 15.0]]
+
+
+@pytest.mark.parametrize("old_decode", [0, 2])
+@pytest.mark.parametrize("late_prefill", [False, True])
+def test_pd_rebootstrap_preserves_original_backlog(service, old_decode, late_prefill):
+    # Distinguish original/recomputed logits even when the input tokens match.
+    prefix = tuple(range(1, 4 + old_decode))
+    boundary = len(prefix)
+
+    def original_prefill():
+        start(service, producer="p", role="prefill")
+        rows(service, 0, prefix[:3], producer="p")
+        send(service, RequestEnd("r", "handed_off", 1, "p"))
+
+    if not late_prefill:
+        original_prefill()
+    if old_decode:
+        start(service, producer="d", role="decode", prefix=prefix[:3])
+        rows(service, 3, prefix[3:], producer="d")
+        send(service, RequestEnd("r", "retracted", 1 + old_decode, "d"))
+
+    start(
+        service,
+        producer="d",
+        epoch=1,
+        prefix=prefix,
+        role="decode",
+        kind=ResumeDecode,
+        history_source=("private", 0),
+    )
+    rows(
+        service,
+        boundary,
+        [7],
+        producer="d",
+        epoch=1,
+        history_origins=(origin("private", 0, boundary - 1),),
+    )
+    send(service, RequestEnd("r", "finished", 2 + old_decode, "d", 1))
+    if late_prefill:
+        original_prefill()
+    # No scoring ticks until old and new public events have both arrived.
+    service.tick()
+    start(service, key="private", producer="p", role="prefill", prompt=boundary)
+    rows(
+        service,
+        0,
+        prefix,
+        key="private",
+        producer="p",
+        features=[2 * x for x in prefix],
+    )
+    finish(service, 1, key="private", producer="p")
+    for _ in range(3):
+        service.tick()
+    expected = [float(sum(prefix[:i])) for i in range(3, boundary + 1)]
+    expected.append(float(2 * sum(prefix) + 7))
+    assert scores(service) == [[value] for value in expected]
+    assert service.result("r")["complete"]
+    assert service.requests["private"].terminal
+
+
+@pytest.mark.parametrize("role, cursor", [("prefill", 3), ("decode", 4), ("decode", 2)])
+def test_pd_resume_rejects_wrong_role_or_boundary(service, role, cursor):
+    start(service, producer="d", role="decode", prefix=(1, 2, 3))
+    send(service, RequestEnd("r", "retracted", 1, "d"))
+    start(
+        service,
+        producer="d",
+        epoch=1,
+        prefix=tuple(range(1, cursor + 1)),
+        role=role,
+        kind=ResumeDecode,
+    )
+    assert service.result("r")["reason"] == "invalid_decode_resume"
 
 
 def test_changed_computation_requires_new_admission(service):

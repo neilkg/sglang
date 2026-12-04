@@ -768,6 +768,7 @@ class MetadataBuffers:
                 f"{customized_info_capacity_env.name} must be non-negative "
                 f"(got {customized_info_capacity})"
             )
+        self._wrote_scorer_route = False
         bootstrap_room_dtype = torch.uint64
         device = "cpu"
         if is_npu():
@@ -1092,10 +1093,16 @@ class MetadataBuffers:
                     )
                 else:
                     self.output_dsa_topk_indices[req.metadata_buffer_index].fill_(-1)
-        # Store bootstrap_room for validation on decode side
-        self.bootstrap_room[req.metadata_buffer_index, 0] = (
-            req.bootstrap_room if req.bootstrap_room is not None else 0
-        )
+        row = self.bootstrap_room[req.metadata_buffer_index]
+        if (route := getattr(req, "scorer_route", None)) is not None:
+            self._wrote_scorer_route = True
+            row[:5] = row.new_tensor(
+                [req.bootstrap_room or 0, *route.handoff_words(req.lora_id)]
+            )
+        else:
+            if self._wrote_scorer_route:
+                row[1:5].zero_()
+            row[0] = req.bootstrap_room or 0
 
 
 #########################

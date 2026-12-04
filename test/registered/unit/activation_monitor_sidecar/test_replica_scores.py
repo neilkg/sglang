@@ -241,6 +241,95 @@ def test_only_listed_scorer_addresses_can_receive_a_lookup(address, tmp_path):
     assert asyncio.run(other.remote_address("caller-chosen-id")) is None
 
 
+def test_worker_resolves_advertised_addresses_to_scorer_ids():
+    ipv4, ipv6 = "10.0.0.7:8001", "[fd00::9]:8001"
+    endpoints = {
+        ipv4: "tcp://10.0.0.7:5557",
+        ipv6: "tcp://[fd00::9]:5557",
+    }
+    server = ServerArgs(
+        model_path="dummy",
+        device="cuda",
+        activation_monitor_sidecar_probes=[{"name": "probe", "checkpoint": "/unused"}],
+        activation_monitor_sidecar_owners=endpoints.copy(),
+        activation_monitor_sidecar_default_owner=ipv6,
+    )
+    config = create_context(server, role="tokenizer").config_bag("observability")
+    assert (
+        config.activation_monitor_sidecar_default_owner
+        == ScoreRoute("fd00::9", 8001, None).owner
+    )
+    assert server.activation_monitor_sidecar_owners == endpoints
+    assert config.activation_monitor_sidecar_owners == {
+        ScoreRoute("10.0.0.7", 8001, None).owner: endpoints[ipv4],
+        ScoreRoute("fd00::9", 8001, None).owner: endpoints[ipv6],
+    }
+
+
+def test_default_scorer_must_be_unambiguous():
+    endpoints = {"10.0.0.7:8001": "tcp://10.0.0.7:5557"}
+    args = dict(
+        model_path="dummy",
+        device="cuda",
+        activation_monitor_sidecar_probes=[{"name": "probe", "checkpoint": "/unused"}],
+    )
+    cfg = create_context(
+        ServerArgs(**args, activation_monitor_sidecar_owners=endpoints.copy()),
+        role="tokenizer",
+    ).config_bag("observability")
+    assert cfg.activation_monitor_sidecar_default_owner == next(
+        iter(cfg.activation_monitor_sidecar_owners)
+    )
+    endpoints["10.0.0.8:8001"] = "tcp://10.0.0.8:5557"
+    for default in (None, "10.0.0.9:8001"):
+        with pytest.raises(ValueError, match="default-owner|Default scorer"):
+            ServerArgs(
+                **args,
+                activation_monitor_sidecar_owners=endpoints,
+                activation_monitor_sidecar_default_owner=default,
+            ).resolve_once()
+
+
+@pytest.mark.parametrize("addresses", [{}, {"[fd00::9]:8001": "tcp://[fd00::9]:5557"}])
+def test_worker_rejects_owner_id_in_scorer_configuration(addresses):
+    owner_id = ScoreRoute("10.0.0.7", 8001, None).owner
+    server = ServerArgs(
+        model_path="dummy",
+        activation_monitor_sidecar_owners={
+            **addresses,
+            owner_id: "tcp://10.0.0.7:5557",
+        },
+    )
+    with pytest.raises(ValueError, match=owner_id):
+        server.resolve_once()
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "scorer:8001",
+        "0.0.0.0:8001",
+        "[::]:8001",
+        "fd00::9:8001",
+        "10.0.0.7:0",
+        "10.0.0.7:65536",
+    ],
+)
+def test_worker_rejects_invalid_scorer_address(key):
+    with pytest.raises(ValueError):
+        routing.resolve_owner_endpoints({key: "ipc:///scorer.sock"})
+
+
+def test_worker_rejects_multiple_endpoints_for_one_owner():
+    with pytest.raises(ValueError, match="Duplicate scorer owner"):
+        routing.resolve_owner_endpoints(
+            {
+                "[fd00::9]:8001": "ipc:///first.sock",
+                "[fd00:0:0:0:0:0:0:9]:8001": "ipc:///second.sock",
+            }
+        )
+
+
 def test_launcher_uses_private_address_and_preserves_custom_ids(tmp_path, monkeypatch):
     members = tmp_path / "monitor-replicas"
     publish_members(members, [("192.0.2.10", 8001)])

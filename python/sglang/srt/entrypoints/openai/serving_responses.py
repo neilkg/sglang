@@ -46,6 +46,7 @@ from openai.types.responses.response_reasoning_summary_part_done_event import (
 from openai_harmony import Message as OpenAIMessage
 from pydantic import BaseModel, TypeAdapter
 
+from sglang.srt.activation_monitors.request_id import validate_scorer_owner
 from sglang.srt.entrypoints.context import (
     ConversationContext,
     HarmonyContext,
@@ -115,7 +116,7 @@ from sglang.srt.parser.response_template import (
     ResponseTemplateToolDetector,
     grammar_holds_calls,
 )
-from sglang.srt.runtime_context import get_disagg, get_serving
+from sglang.srt.runtime_context import get_disagg, get_observability, get_serving
 from sglang.srt.sampling.sampling_params import (
     set_request_reasoning_end_token_ids,
 )
@@ -752,6 +753,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                         sampling_params=sampling_params,
                         stream=request.stream,
                         rid=request.request_id,
+                        scorer_owner=request.scorer_owner,
                         session_id=request.session_id,
                         extra_key=request.extra_key,
                         cache_salt=request.cache_salt,
@@ -764,6 +766,13 @@ class OpenAIServingResponses(OpenAIServingChat):
                         background=request.background and not request.stream,
                         require_reasoning=require_reasoning,
                     )
+
+                    # Validate before storing history or returning a background ID.
+                    if (
+                        request.scorer_owner is not None
+                        or get_observability().activation_monitor_sidecar_owners
+                    ):
+                        await validate_scorer_owner(adapted_request, raw_request)
 
                     generator = self._generate_with_builtin_tools(
                         request.request_id,
@@ -3554,6 +3563,9 @@ class OpenAIServingResponses(OpenAIServingChat):
         **kwargs,
     ) -> AsyncGenerator[Any, None]:
         """Generate with builtin tool support for harmony-based models."""
+        # Admission fills in the default on each engine request. Preserve omission
+        # so a tool continuation does not turn the default into an explicit override.
+        requested_owner = adapted_request.scorer_owner
         orig_priority = priority or 0
 
         while True:
@@ -3591,6 +3603,7 @@ class OpenAIServingResponses(OpenAIServingChat):
                 sampling_params=sampling_params,
                 stream=adapted_request.stream,
                 rid=request_id,
+                scorer_owner=requested_owner,
                 session_id=adapted_request.session_id,
                 extra_key=adapted_request.extra_key,
                 cache_salt=adapted_request.cache_salt,

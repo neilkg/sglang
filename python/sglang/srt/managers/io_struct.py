@@ -53,7 +53,7 @@ import zmq.asyncio
 from pydantic import PlainValidator
 
 from sglang.srt.activation_monitors.output import MonitorOutputChunk
-from sglang.srt.activation_monitors.request_id import new_generation_id
+from sglang.srt.activation_monitors.request_id import ScorerRoute, new_generation_id
 from sglang.srt.beam_search.types import BeamSearchSequence
 from sglang.srt.environ import envs
 from sglang.srt.lora.lora_registry import LoRARef
@@ -223,6 +223,11 @@ class GenerateReqInput:
     # Request ID(s). If omitted, generated during normalization. For batch
     # requests, a string is expanded to per-item IDs using it as a prefix.
     rid: Optional[Union[str, List[str]]] = field(default=None, kw_only=True)
+    # Trusted worker routing metadata. A single admission (including parallel samples)
+    # has one owner. Independently admitted requests can share a scheduler batch.
+    scorer_owner: Optional[str] = field(default=None, kw_only=True)
+    # Set only after authenticating an internal PD rebootstrap.
+    scorer_reprefill: bool = field(default=False, init=False)
     # Stable identity shared by requests in the same session. Unlike
     # session_params, this does not alter or reconstruct the prompt.
     session_id: Optional[str] = field(default=None, kw_only=True)
@@ -442,9 +447,11 @@ class GenerateReqInput:
     def regenerate_rid(self):
         """Generate a new request ID and return it."""
         if isinstance(self.rid, list):
-            self.rid = [new_generation_id() for _ in range(len(self.rid))]
+            self.rid = [
+                new_generation_id(self.scorer_owner) for _ in range(len(self.rid))
+            ]
         else:
-            self.rid = new_generation_id()
+            self.rid = new_generation_id(self.scorer_owner)
         return self.rid
 
     def _validate_rid_uniqueness(self):
@@ -648,7 +655,7 @@ class GenerateReqInput:
         else:
             self.sampling_params = self.sampling_params.copy()
         if self.rid is None:
-            self.rid = new_generation_id()
+            self.rid = new_generation_id(self.scorer_owner)
         elif not isinstance(self.rid, str):
             raise ValueError("rid should be a string for a single request.")
         if self.return_logprob is None:
@@ -898,7 +905,7 @@ class GenerateReqInput:
     def _normalize_rid(self, num):
         """Normalize request IDs for batch processing."""
         if self.rid is None:
-            self.rid = [new_generation_id() for _ in range(num)]
+            self.rid = [new_generation_id(self.scorer_owner) for _ in range(num)]
         elif isinstance(self.rid, str):
             # Unpadded on purpose: clients and the Rust server rebuild `<rid>_<i>`.
             new_rids = [f"{self.rid}_{i}" for i in range(num)]
@@ -1104,6 +1111,7 @@ class GenerateReqInput:
             return cache[i]
         sub = GenerateReqInput(
             rid=self.rid[i],
+            scorer_owner=self.scorer_owner,
             session_id=self.session_id,
             text=self.text[i] if self.text is not None else None,
             input_ids=self.input_ids[i] if self.input_ids is not None else None,
@@ -1337,6 +1345,8 @@ class TokenizedGenerateReqInput(BaseReq, kw_only=True):
 
     # Whether to return configured activation-monitor scores.
     return_activation_monitors: bool = False
+
+    scorer_route: Optional[ScorerRoute] = None
 
     def wrap_pickle_fields(self):
         self.mm_inputs = wrap_object_fields_as_pickle(self.mm_inputs)

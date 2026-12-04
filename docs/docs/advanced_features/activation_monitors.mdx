@@ -306,6 +306,59 @@ unknown request. If B cannot read the membership file or connect to a listed
 owner, it returns 503. Scores remain available while the owner retains them.
 Without a configured replica file, score reads use the local scorer.
 
+#### Choose a scorer independently of the generation worker
+
+A router can select one scorer per request before prefill. Configure each eligible
+prefill and decode worker with the scorers’ advertised HTTP addresses and feature
+endpoints. With multiple scorers, set an explicit default for requests without an
+assignment, including worker health checks and warmup.
+
+```bash
+--activation-monitor-sidecar-owners '{"10.0.0.7:8001":"tcp://10.0.0.7:5557","10.0.0.8:8001":"tcp://10.0.0.8:5557"}' \
+--activation-monitor-sidecar-default-owner 10.0.0.7:8001
+```
+
+A single entry is its own default. For a fixed scorer, use
+`--activation-monitor-sidecar-endpoint`. Pool members share a 512 MiB export
+budget per publishing worker by default (`--activation-monitor-sidecar-queue-bytes`).
+
+A trusted application can pass `scorer_owner` to `Engine.generate` or
+`Engine.async_generate`. Python HTTP clients can pass it to `/generate`,
+`/v1/chat/completions`, `/v1/completions`, or `/v1/responses`. Configure the same
+`SGLANG_SCORER_ROUTING_KEY` on the trusted router and workers. If the server
+requires an ordinary API key, also send its usual `Authorization` header.
+
+```bash
+curl http://localhost:30000/generate \
+  -H "X-SGLang-Scorer-Authorization: Bearer $SGLANG_SCORER_ROUTING_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Hello","scorer_owner":"10.0.0.7:8001","sampling_params":{"max_new_tokens":8}}'
+```
+
+If all scorers are unavailable, a trusted router can send `scorer_owner: "unscored"`
+to both PD workers. Generation continues in a separate cache namespace and the
+worker skips feature export for that request.
+
+When a router assigns the scorer, clients can omit `scorer_owner`. Both PD legs
+must receive the same owner, bootstrap room, and original tenant salt. For native
+HTTP retries, configure the same routing key on both legs and the same ordinary
+API key if one is enabled.
+
+For LoRA with named scorers and PD, preload the same adapter with `--lora-paths`
+on both workers. A runtime load or reload assigns a worker-local ID, so requests
+using that adapter are rejected before dispatch.
+
+To add a scorer, make its destination available on all eligible workers before
+routing requests to it. Keep the default stable across workers. To retire a
+scorer, stop assigning new requests to it, drain its active requests, and keep its
+score-read route until retained results expire. Then remove it from the worker maps.
+
+Use the returned request ID to read scores. For untagged IDs, including the
+`resp_` IDs from `/v1/responses`, query the selected scorer directly. Route
+follow-up requests to the same scorer to reuse cached prefixes. If that scorer
+evicts the history or restarts, scores can become unavailable even while the
+prefix is cached.
+
 #### Input-token scores
 
 Input delivery is off by default. Add `--activation-monitor-sidecar-input-scores`

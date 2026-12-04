@@ -169,10 +169,14 @@ class SidecarFixture:
             "Sidecar failed to become healthy:\n" + cls.sidecar_log.read()
         )
 
-    def snapshot(self, rid, complete=True):
+    def snapshot(self, rid, complete=True, *, url=None, scope="output"):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
-            response = requests.get(f"{self.url}/v1/monitor_scores/{rid}", timeout=5)
+            response = requests.get(
+                f"{url or self.url}/v1/monitor_scores/{rid}",
+                params={"scope": scope},
+                timeout=5,
+            )
             if response.status_code != 404:
                 response.raise_for_status()
                 value = response.json()

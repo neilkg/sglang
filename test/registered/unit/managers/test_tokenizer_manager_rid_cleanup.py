@@ -1266,6 +1266,7 @@ def _make_tm_for_generate(case, enable_lora=False) -> TokenizerManager:
 
 def _make_generate_obj(rid, is_single):
     obj = MagicMock(spec=GenerateReqInput)
+    obj.scorer_owner = None
     obj.return_activation_monitors = False
     obj.routed_dp_rank = None
     obj.is_single = is_single
@@ -2482,6 +2483,71 @@ class TestAbortBeforeDispatch(CustomTestCase):
 
 
 class TestLoRARequestLifecycle(CustomTestCase):
+    def test_named_scorer_pd_requires_launch_adapter_ids(self):
+        tm = _make_tm_for_generate(self, enable_lora=True)
+        owner = "a" * 32
+        launch_refs = [
+            LoRARef(lora_id=LoRARef.deterministic_id(n, n), lora_name=n, lora_path=n)
+            for n in ("static", "adapter")
+        ]
+
+        async def drive():
+            tm.init_lora()
+            tm.update_lora_adapter_communicator = AsyncMock(
+                return_value=[io_struct.LoRAUpdateOutput(success=True)]
+            )
+            unload = io_struct.UnloadLoRAAdapterReqInput(lora_name="adapter")
+            self.assertTrue((await tm.unload_lora_adapter(unload)).success)
+            for mode in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE):
+                tm.disaggregation_mode = mode
+                if mode == DisaggregationMode.DECODE:
+                    load = io_struct.LoadLoRAAdapterReqInput(
+                        lora_name="adapter", lora_path="adapter"
+                    )
+                    self.assertTrue((await tm.load_lora_adapter(load)).success)
+                obj = GenerateReqInput(
+                    text=["x"] * 4, lora_path=["static", None, "adapter", "adapter"]
+                )
+                tm.update_lora_adapter_communicator.reset_mock()
+                with self.assertRaisesRegex(ValueError, "--lora-paths"):
+                    await anext(tm.generate_request(obj))
+                tm.update_lora_adapter_communicator.assert_not_awaited()
+                self.assertIsNone(obj.lora_id)
+                if mode == DisaggregationMode.DECODE:
+                    current = tm.lora_ref_cache["adapter"].lora_id
+                    self.assertNotEqual(current, launch_refs[1].lora_id)
+                await asyncio.gather(*tm._lora_release_tasks)
+                self.assertFalse(tm.rid_to_state)
+                self.assertTrue(
+                    all(c.value() == 0 for c in tm.lora_registry._counters.values())
+                )
+
+            with self.assertRaisesRegex(ValueError, "--lora-paths"):
+                await anext(
+                    tm.generate_request(
+                        GenerateReqInput(text="x", lora_id=launch_refs[0].lora_id)
+                    )
+                )
+            for mode, route, path in (
+                (DisaggregationMode.DECODE, owner, None),
+                (DisaggregationMode.PREFILL, owner, "static"),
+                (DisaggregationMode.PREFILL, None, "adapter"),
+                (DisaggregationMode.NULL, owner, "adapter"),
+            ):
+                tm.disaggregation_mode = mode
+                obj = GenerateReqInput(text="x", lora_path=path, scorer_owner=route)
+                await tm._validate_and_resolve_lora(obj)
+                if path:
+                    await tm.lora_registry.release(obj.lora_id)
+
+        with get_context().override_server_args(
+            enable_lora=True,
+            lora_paths=launch_refs,
+            activation_monitor_sidecar_owners={owner: "ipc://a"},
+            activation_monitor_sidecar_default_owner=owner,
+        ):
+            asyncio.run(drive())
+
     def test_abort_waiter_preserves_reused_rid(self):
         """An old abort must neither erase a new request nor release its reference."""
 

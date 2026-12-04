@@ -1249,7 +1249,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             req=req, kv_receiver=kv_receiver, is_rebootstrap=is_rebootstrap
         )
         move([decode_req], self.queue)
-        notify_sidecar_decode_admitted(req)
+        if getattr(req, "scorer_route", None) is None:
+            notify_sidecar_decode_admitted(req)
         return decode_req
 
     def hold_rebootstrap(self, req: Req) -> None:
@@ -3455,13 +3456,11 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             output_bootstrap_room,
         ) = self.metadata_buffers.get_buf(idx)
 
-        # Validate bootstrap_room to detect context corruption
-        actual_room = output_bootstrap_room[0].item()
-        expected_room = (
-            decode_req.req.bootstrap_room
-            if decode_req.req.bootstrap_room is not None
-            else 0
-        )
+        req = decode_req.req
+        route = getattr(req, "scorer_route", None)
+        actual_room, *namespace_words = output_bootstrap_room[:5].tolist()
+        actual_namespace = namespace_words if any(namespace_words) else None
+        expected_room = req.bootstrap_room or 0
 
         if _is_fake_transfer(decode_req.req):
             pass
@@ -3502,6 +3501,20 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             decode_req.kv_receiver.clear()
             decode_req.kv_receiver = None
             return
+        elif actual_namespace != (route.handoff_words(req.lora_id) if route else None):
+            prepare_abort(
+                req,
+                "Scorer owner, tenant salt or adapter mismatch at PD handoff",
+                status_code=HTTPStatus.BAD_REQUEST,
+            )
+            decode_req.kv_receiver.clear()
+            decode_req.kv_receiver = None
+            return
+
+        if route is not None:
+            if decode_req.is_rebootstrap:
+                route.resume_retraction = req.retraction_count
+            notify_sidecar_decode_admitted(req)
 
         self._commit_hicache_local_restore_to_req(decode_req)
 
@@ -3526,7 +3539,6 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         decode_req.req.customized_info.setdefault(key, []).extend(
                             values
                         )
-            req = decode_req.req
             logprob_token_id = logprob = top_logprobs_val = top_logprobs_idx = None
             if req.return_logprob:
                 top_logprobs_num = req.logprob.top_logprobs_num

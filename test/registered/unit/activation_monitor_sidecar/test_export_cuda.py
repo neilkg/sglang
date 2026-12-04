@@ -16,7 +16,7 @@ register_cuda_ci(est_time=15, stage="base-b", runner_config="1-gpu-small")
 class TestSidecarExportCuda(unittest.TestCase):
     def test_unified_history_graph_follows_remapped_pages(self):
         binding = object.__new__(SidecarBinding)
-        binding.input_scores, binding.publisher = True, object()
+        binding.input_scores, binding.publishers = True, {None: object()}
         binding.history_window, binding.page_size = 2, 4
         binding.cache_owner = SimpleNamespace(layer_transfer_counter=None)
         binding.req_to_token = torch.tensor([[4, 5, 6]], device="cuda")

@@ -4,20 +4,11 @@ from __future__ import annotations
 
 import argparse
 import json
-from typing import (
-    Any,
-    Dict,
-    List,
-    Optional,
-)
+from typing import Any, Dict, List, Optional
 
 import msgspec
 
-from sglang.srt.arg_groups.arg_utils import (
-    A,
-    Arg,
-    json_list_type,
-)
+from sglang.srt.arg_groups.arg_utils import A, Arg, json_list_type
 
 
 class Observability(msgspec.Struct):
@@ -35,6 +26,17 @@ class Observability(msgspec.Struct):
     activation_monitor_sidecar_endpoint: A[
         Optional[str], "ZMQ endpoint for asynchronous stateful probe features."
     ] = None
+    activation_monitor_sidecar_owners: A[
+        Optional[dict[str, str]],
+        Arg(
+            help="Map each scorer's advertised HTTP IP:port to its ZMQ feature endpoint (JSON object).",
+            type_parser=json.loads,
+        ),
+    ] = None
+    activation_monitor_sidecar_default_owner: A[
+        Optional[str],
+        "Advertised scorer IP:port for unassigned requests. Required with multiple owners.",
+    ] = None
     activation_monitor_sidecar_probes: A[
         Optional[List[dict[str, str]]],
         Arg(
@@ -43,7 +45,7 @@ class Observability(msgspec.Struct):
         ),
     ] = None
     activation_monitor_sidecar_queue_bytes: A[
-        int, "Maximum bytes retained by the nonblocking probe feature exporter."
+        int, "Byte budget for queued probe feature batches per publishing worker."
     ] = 512 << 20
     activation_monitor_sidecar_input_scores: A[
         bool, "Retain input-token scores and export cached input computation IDs."
