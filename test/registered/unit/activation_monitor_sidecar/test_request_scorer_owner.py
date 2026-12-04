@@ -331,7 +331,9 @@ def test_rebootstrap_preserves_salt_and_authenticates_only_original_payload():
         options = scorer_rebootstrap_options(payload)
         assert options["allow_redirects"] is False
         request = SimpleNamespace(
-            headers=options["headers"], json=AsyncMock(return_value=payload)
+            scope={"type": "http", "method": "POST", "path": "/generate"},
+            headers=options["headers"],
+            json=AsyncMock(return_value=payload),
         )
         obj = TypeAdapter(GenerateReqInput).validate_python(
             {**payload, "scorer_reprefill": True}

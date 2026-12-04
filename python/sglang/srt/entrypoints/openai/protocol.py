@@ -431,6 +431,7 @@ class CompletionRequest(PDRoutingFields):
     ignore_eos: bool = False
     skip_special_tokens: bool = True
     lora_path: Optional[Union[List[Optional[str]], Optional[str]]] = None
+    scorer_owner: Optional[str] = None
     session_id: Optional[str] = None
     session_params: Optional[Dict] = None
     response_format: Optional[Union[ResponseFormat, StructuralTagResponseFormat]] = None
@@ -1102,6 +1103,7 @@ class ChatCompletionRequest(PDRoutingFields):
     continue_final_message: bool = False
     skip_special_tokens: bool = True
     lora_path: Optional[Union[List[Optional[str]], Optional[str]]] = None
+    scorer_owner: Optional[str] = None
     session_id: Optional[str] = None
     session_params: Optional[Dict] = None
     separate_reasoning: bool = True
@@ -2150,6 +2152,7 @@ class ResponsesRequest(PDRoutingFields):
         default_factory=lambda: f"resp_{uuid.uuid4().hex}",
         description="The request_id related to this request. If the caller does not set it, a random uuid will be generated.",
     )
+    scorer_owner: Optional[str] = None
     session_id: Optional[str] = None
     priority: int = Field(default=0, description="Request priority")
     extra_key: Optional[str] = Field(

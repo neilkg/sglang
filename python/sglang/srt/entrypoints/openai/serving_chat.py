@@ -1344,6 +1344,7 @@ class OpenAIServingChat(OpenAIServingBase):
             return_routed_experts=request.return_routed_experts,
             routed_experts_start_len=request.routed_experts_start_len,
             rid=request.rid,
+            scorer_owner=request.scorer_owner,
             session_id=request.session_id,
             extra_key=request.extra_key,
             cache_salt=request.cache_salt,

@@ -322,10 +322,11 @@ A single entry is its own default. For a fixed scorer, use
 `--activation-monitor-sidecar-endpoint`. Pool members share a 512 MiB export
 budget per publishing worker by default (`--activation-monitor-sidecar-queue-bytes`).
 
-A trusted application can pass the advertised address to `Engine.generate` or
-`Engine.async_generate`. For native HTTP, provision the same `SGLANG_SCORER_ROUTING_KEY`
-on the trusted router and the workers. If the server requires an ordinary API key,
-also send its usual `Authorization` header.
+A trusted application can pass `scorer_owner` to `Engine.generate` or
+`Engine.async_generate`. Python HTTP clients can pass it to `/generate`,
+`/v1/chat/completions`, `/v1/completions`, or `/v1/responses`. Configure the same
+`SGLANG_SCORER_ROUTING_KEY` on the trusted router and workers. If the server
+requires an ordinary API key, also send its usual `Authorization` header.
 
 ```bash
 curl http://localhost:30000/generate \
@@ -339,15 +340,20 @@ must receive the same owner, bootstrap room, and original tenant salt. For nativ
 HTTP retries, configure the same routing key on both legs and the same ordinary
 API key if one is enabled.
 
+For LoRA with named scorers and PD, preload the same adapter with `--lora-paths`
+on both workers. A runtime load or reload assigns a worker-local ID, so requests
+using that adapter are rejected before dispatch.
+
 To add a scorer, make its destination available on all eligible workers before
 routing requests to it. Keep the default stable across workers. To retire a
 scorer, stop assigning new requests to it, drain its active requests, and keep its
 score-read route until retained results expire. Then remove it from the worker maps.
 
-Use the returned request ID to read scores, or query the selected scorer
-directly if you supplied an untagged ID. Route follow-up requests to the same
-scorer to reuse cached prefixes. If that scorer evicts the history or restarts,
-scores can become unavailable even while the prefix is cached.
+Use the returned request ID to read scores. For untagged IDs, including the
+`resp_` IDs from `/v1/responses`, query the selected scorer directly. Route
+follow-up requests to the same scorer to reuse cached prefixes. If that scorer
+evicts the history or restarts, scores can become unavailable even while the
+prefix is cached.
 
 #### Input-token scores
 

@@ -105,6 +105,14 @@ def _retry_authorization(proof, api_key):
     return "SGLang-Retry " + tag.hex()
 
 
+def _native_retry_route(scope):
+    return (
+        scope["type"] == "http"
+        and scope["method"] == "POST"
+        and scope["path"] == "/generate"
+    )
+
+
 def authorize_scorer_retry(scope, headers, api_key):
     # Admission verifies the payload bound to this credential before generation.
     proof = headers.get(_REBOOTSTRAP_PROOF_HEADER)
@@ -112,9 +120,7 @@ def authorize_scorer_retry(scope, headers, api_key):
         api_key
         and proof
         and len(proof) == 64
-        and scope["type"] == "http"
-        and scope["method"] == "POST"
-        and scope["path"] == "/generate"
+        and _native_retry_route(scope)
         and get_observability().activation_monitor_sidecar_owners
     ):
         return False
@@ -124,13 +130,15 @@ def authorize_scorer_retry(scope, headers, api_key):
     )
 
 
-async def admit_scorer_owner(obj, request):
+async def validate_scorer_owner(obj, request):
+    """Resolve the admitted owner and retry status without mutating the request."""
     from sglang_activation_monitor_sidecar.routing import owner_id_from_address
 
     from sglang.srt.utils.auth import bearer_token_matches
 
     owners = get_observability().activation_monitor_sidecar_owners
     owner = obj.scorer_owner
+    reprefill = False
     if owners and isinstance(owner, str) and ":" in owner:
         try:
             owner = owner_id_from_address(owner)
@@ -145,7 +153,8 @@ async def admit_scorer_owner(obj, request):
         proof = request.headers.get(_REBOOTSTRAP_PROOF_HEADER)
         if proof is not None:
             if (
-                not owner
+                not _native_retry_route(request.scope)
+                or not owner
                 or not key
                 or any(header.startswith("x-override-") for header in request.headers)
                 or not hmac.compare_digest(
@@ -154,7 +163,7 @@ async def admit_scorer_owner(obj, request):
                 )
             ):
                 raise ValueError("Invalid trusted scorer rebootstrap proof")
-            obj.scorer_reprefill = True
+            reprefill = True
         elif owner is not None and not bearer_token_matches(
             request.headers.get("x-sglang-scorer-authorization"), key
         ):
@@ -167,6 +176,11 @@ async def admit_scorer_owner(obj, request):
     ):
         raise ValueError("Named scorer owners do not support session-owned KV slots")
     reject_reserved_caller_rids(obj, named=True, trusted_owner=owner)
-    obj.scorer_owner = (
-        owner or get_observability().activation_monitor_sidecar_default_owner
+    return (
+        owner or get_observability().activation_monitor_sidecar_default_owner,
+        reprefill,
     )
+
+
+async def admit_scorer_owner(obj, request):
+    obj.scorer_owner, obj.scorer_reprefill = await validate_scorer_owner(obj, request)

@@ -1119,6 +1119,14 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             or get_observability().activation_monitor_sidecar_owners
         ):
             await admit_scorer_owner(obj, request)
+            if (
+                obj.lora_id is not None
+                and self.disaggregation_mode != DisaggregationMode.NULL
+            ):
+                raise ValueError(
+                    "Select named scorer PD adapters by lora_path from --lora-paths; "
+                    "lora_id is assigned by the worker."
+                )
         else:
             reject_reserved_caller_rids(obj)
 
@@ -2549,7 +2557,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         """Schedule at most one LoRA release per state, returning the new task if any."""
         if state.lora_released:
             return None
-        if not (self.enable_lora and state.obj.lora_path):
+        if not (self.enable_lora and state.obj.lora_path) or state.obj.lora_id is None:
             return None
         state.lora_released = True
         task = asyncio.create_task(self.lora_registry.release(state.obj.lora_id))
@@ -4696,6 +4704,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         await self._resolve_lora_path(obj)
 
     async def _resolve_lora_path(self, obj: Union[GenerateReqInput, EmbeddingReqInput]):
+        require_startup_adapter = (
+            isinstance(obj, GenerateReqInput)
+            and obj.scorer_owner is not None
+            and self.disaggregation_mode != DisaggregationMode.NULL
+        )
         if isinstance(obj.lora_path, str):
             unique_lora_paths = set([obj.lora_path])
         else:
@@ -4717,6 +4730,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
         for lora_path in unregistered_loras:
             if lora_path is None:
                 continue
+
+            if require_startup_adapter:
+                raise ValueError(
+                    f"LoRA adapter {lora_path!r} is not loaded. Named scorer PD "
+                    "requires the adapter to remain preloaded with --lora-paths."
+                )
 
             if lora_path not in self.lora_ref_cache:
                 raise ValueError(
@@ -4742,7 +4761,18 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 )
 
         # Look up the LoRA ID from the registry and start tracking ongoing LoRA requests.
-        obj.lora_id = await self.lora_registry.acquire(obj.lora_path)
+        acquired = await self.lora_registry.acquire(obj.lora_path)
+        if require_startup_adapter:
+            ids = set(acquired) if isinstance(acquired, list) else {acquired}
+            ids.discard(None)
+            if not ids.issubset(ref.lora_id for ref in get_lora().lora_paths or ()):
+                # Release the entire acquisition before publishing IDs to batch children.
+                await asyncio.shield(self.lora_registry.release(acquired))
+                raise ValueError(
+                    "Named scorer PD requires adapters preloaded with --lora-paths "
+                    "on both workers. Runtime loads and reloads have worker-local IDs."
+                )
+        obj.lora_id = acquired
         # Propagate lora_id to any sub-objects already cached by __getitem__.
         for i, sub_obj in obj.__dict__.get("_sub_obj_cache", {}).items():
             sub_obj.lora_id = (
